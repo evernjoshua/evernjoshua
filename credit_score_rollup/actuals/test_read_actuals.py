@@ -76,10 +76,15 @@ def main():
     print(cmap.to_string(index=False))
     gone = cmap[cmap["column in your file"] == "- MISSING -"]["used as"].tolist()
     assert gone == ["Campaign"], gone      # the only one the file lacks
+    # the credit score is dropped on read, like ACCOUNT
+    assert cmap.loc[cmap["column in your file"] == "APPLICATIONCREDITSCORE",
+                    "used as"].iloc[0] == "- ignored"
 
     log = []
     df = ra.resolve_columns(raw, report=log)
     assert "ACCOUNT" not in df.columns and "ANNUALFEEGROUP" not in df.columns
+    assert not [c for c in df.columns if "score" in str(c).lower()], \
+        [c for c in df.columns if "score" in str(c).lower()]
     print("\nvalues found")
     print(ra.dimension_values(df).to_string(index=False))
 
@@ -90,7 +95,10 @@ def main():
     assert per_cohort > 1, per_cohort
     print(f"\nextract grain: {per_cohort:.0f} score points per cohort-month")
 
-    df = ra.weight_score(df, report=log)
+    # the score points are summed away before anything walks across MOB
+    before = len(df)
+    df = ra.collapse_to_cohort(df, report=log)
+    assert len(df) == before / per_cohort, (len(df), before, per_cohort)
     df = ra.add_cumulative(df, report=log)
     df = ra.keep_year_mobs(df, report=log)
     df = ra.aggregate(df, report=log)
@@ -115,16 +123,9 @@ def main():
                       r["Cumul. Pretax"] / r[ra.AVG_REC] / r["MOB"] * 12)
     assert np.isclose(r[ra.AVG_LINE], r["ActiveCreditLine"] / r["ActiveAccounts"])
 
-    # the score survives the grouping as an account-weighted average, and
-    # lands inside the range of the score points that went into it
-    assert ra.AVG_SCORE in df.columns, "credit score was dropped"
-    for _i, row in df.iterrows():
-        lo, hi = min(SCORES[row["VantageRange"]]), max(SCORES[row["VantageRange"]])
-        assert lo <= row[ra.AVG_SCORE] <= hi, (row["VantageRange"],
-                                               row[ra.AVG_SCORE], lo, hi)
-    # and the grouping says what it collapsed
-    assert any("collapsed by the grouping" in n and "AppScore" in n
-               for n in log), [n for n in log if "collapse" in n]
+    # nothing score-shaped survives
+    assert not [c for c in df.columns if "score" in str(c).lower()]
+    assert any("credit-score split" in n for n in log), log
     assert (df[ra.UNIT_RATE] > 0).all() and (df[ra.UNIT_RATE] < 1).all()
     assert (df[ra.BOARDS] > 0).all(), "boards must survive to MOB 12/24/36"
 
@@ -134,11 +135,10 @@ def main():
               f" {r[ra.YEAR]}  unit C/O {r[ra.UNIT_RATE]:>7.2%}"
               f"  $ C/O {r[ra.DOLLAR_RATE]:>7.2%}"
               f"  ROA {r[ra.ROA]:>8.2%}"
-              f"  avg line ${r[ra.AVG_LINE]:>6,.0f}"
-              f"  avg score {r[ra.AVG_SCORE]:>5.0f}")
+              f"  avg line ${r[ra.AVG_LINE]:>6,.0f}")
 
     # ---- the same file written as monthly flows gives the same answers -----
-    monthly = ra.weight_score(
+    monthly = ra.collapse_to_cohort(
         ra.resolve_columns(fixture(cumulative=False), report=[]), report=[])
     log2 = []
     m = ra.add_cumulative(monthly, report=log2)
@@ -155,8 +155,8 @@ def main():
     # ---- a rate over 100% ---------------------------------------------
     # With enough charge-offs, cumulative units pass the count of accounts
     # still active - the numerator is a running total and "active" is not.
-    heavy = ra.weight_score(ra.resolve_columns(fixture(hazard=0.025),
-                                               report=[]), report=[])
+    heavy = ra.collapse_to_cohort(
+        ra.resolve_columns(fixture(hazard=0.025), report=[]), report=[])
     heavy = ra.aggregate(ra.keep_year_mobs(ra.add_cumulative(heavy, report=[]),
                                            report=[]), report=[])
 

@@ -14,29 +14,24 @@ the cells in order. `read_actuals.py` is the same code as a module, with
 | Avg Credit Line | `ACTIVECREDITLINE` / `ACTIVEACCOUNTINDICATOR` |
 | Booked Accounts | `NEWACCOUNTS` |
 
-Only MOB 12, 24 and 36 are kept, as Yr 1, Yr 2 and Yr 3. `ACCOUNT` and
-`ANNUALFEEGROUP` are ignored. Names are matched ignoring case, spaces,
+Only MOB 12, 24 and 36 are kept, as Yr 1, Yr 2 and Yr 3. `ACCOUNT`,
+`ANNUALFEEGROUP` and `APPLICATIONCREDITSCORE` are ignored. Names are matched ignoring case, spaces,
 underscores and punctuation.
 
-## The extract's grain, and the credit score
+## The extract's grain
 
-The file is **one row per score point**: several rows share a vintage, band,
-fee and credit line and differ only by `APPLICATIONCREDITSCORE`. Summing them
-is what produces a band-level figure, which is the grain the heat map works
-at.
+The file is **one row per credit-score point**: several rows share a vintage,
+band, fee and credit line and differ only by `APPLICATIONCREDITSCORE`.
 
-Two consequences:
+`APPLICATIONCREDITSCORE` is ignored - `VANTAGERANGE` is the band that
+matters - and `collapse_to_cohort` sums those rows together **before**
+anything walks across MOB. That leaves one clean month-on-month series per
+cohort, which the running totals and the cumulative-or-monthly test need.
 
-- A score cannot be summed, so it is carried as an **account-weighted
-  average** (`Avg Application Credit Score`) rather than being dropped. Put
-  `AppScore` in `by=` to keep score points as separate rows instead.
-- Anything that walks across MOB - a running total, a running mean, the
-  cumulative-or-monthly test - groups by **score point**, not by cohort.
-  Grouping by cohort interleaves several rising series and reads them as a
-  zigzag, which made a cumulative file look monthly.
-
-`aggregate` reports every column the grouping collapses, so nothing leaves
-quietly.
+The order matters. Cumulating first reads the interleaved score-point rows as
+a zigzag, which made a cumulative file look monthly and cumulate twice.
+Summing flows and then cumulating gives the same answer as cumulating and
+then summing, so nothing is lost by doing it this way round.
 
 ## The unit charge-off denominator
 

@@ -18,6 +18,26 @@ Only MOB 12, 24 and 36 are kept, as Yr 1, Yr 2 and Yr 3. `ACCOUNT` and
 `ANNUALFEEGROUP` are ignored. Names are matched ignoring case, spaces,
 underscores and punctuation.
 
+## The extract's grain, and the credit score
+
+The file is **one row per score point**: several rows share a vintage, band,
+fee and credit line and differ only by `APPLICATIONCREDITSCORE`. Summing them
+is what produces a band-level figure, which is the grain the heat map works
+at.
+
+Two consequences:
+
+- A score cannot be summed, so it is carried as an **account-weighted
+  average** (`Avg Application Credit Score`) rather than being dropped. Put
+  `AppScore` in `by=` to keep score points as separate rows instead.
+- Anything that walks across MOB - a running total, a running mean, the
+  cumulative-or-monthly test - groups by **score point**, not by cohort.
+  Grouping by cohort interleaves several rising series and reads them as a
+  zigzag, which made a cumulative file look monthly.
+
+`aggregate` reports every column the grouping collapses, so nothing leaves
+quietly.
+
 ## Cumulative or monthly
 
 The extract may carry the flow columns either way, so `detect_cumulative`

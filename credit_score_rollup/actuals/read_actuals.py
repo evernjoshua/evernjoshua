@@ -80,7 +80,16 @@ DIMENSIONS = ["Campaign", "Vintage", "VintageDate", "Subchannel",
 MEASURES = ["NewAccounts", "Receivable", "UnitCO", "UnwindCount",
             "ActiveAccounts", "DollarCOBefore", "DollarCOAfter",
             "ActiveCreditLine", "ThirtyPlusUnit", "ThirtyPlusBal",
-            "BucketAmount", "GrossRevenue", "Pretax"]
+            "BucketAmount", "GrossRevenue", "Pretax", "_ScoreWeighted"]
+
+# APPLICATIONCREDITSCORE is a DIMENSION in the extract, not a measure: the
+# file is one row per score point, so several rows share a vintage, band, fee
+# and credit line and differ only by score. Collapsing them is what produces a
+# band-level figure, which is the grain the heat map works at - but summing a
+# score would be meaningless, so it is carried as an account-weighted average
+# instead of being dropped. Put "AppScore" in GROUP_BY to keep score points
+# as separate rows.
+SCORE_WEIGHT = "ActiveAccounts"
 
 # Which dollar charge-off column stands behind the $ C/O rate. The spec says
 # "cumulative net charge off BEFORE recoveries"; "DollarCOAfter" is the other.
@@ -98,6 +107,7 @@ UNIT_RATE  = "Unit Charge-Off Rate"
 DOLLAR_RATE = "Dollar Charge-Off Rate"
 ROA        = "ROA"
 AVG_LINE   = "Avg Credit Line"
+AVG_SCORE  = "Avg Application Credit Score"
 YEAR       = "Year"
 CUM = {c: f"Cumul. {c}" for c in ("UnitCO", "DollarCOBefore", "DollarCOAfter",
                                   "Pretax")}
@@ -183,7 +193,45 @@ def dimension_values(df, *, limit=12):
 
 
 def cohort_keys(df):
+    """The grain the heat map wants: everything except the score point."""
     return [c for c in DIMENSIONS if c in df.columns]
+
+
+def series_keys(df):
+    """The grain ONE month-on-month series lives at, in the file as given.
+
+    The extract splits each cohort by APPLICATIONCREDITSCORE, so a cohort
+    holds several interleaved series. Anything that walks across MOB - a
+    running total, a running mean, or the cumulative-or-monthly test - has to
+    group by this, not by cohort_keys, or it mixes the score points together
+    and reads one rising series as a zigzag.
+    """
+    keys = cohort_keys(df)
+    if "AppScore" in df.columns:
+        keys = keys + ["AppScore"]
+    return keys
+
+
+def weight_score(df, *, report=None):
+    """Carry APPLICATIONCREDITSCORE through the sum as a weighted total.
+
+    Scores cannot be added, so score x accounts is summed and divided back out
+    after the grouping. Without this the column would simply disappear.
+    """
+    notes = report if report is not None else []
+    out = df.copy()
+    if "AppScore" not in out.columns:
+        return out
+    if SCORE_WEIGHT not in out.columns:
+        notes.append(f"AppScore present but {SCORE_WEIGHT} is not, so no "
+                     f"weighted average score")
+        return out
+    score = pd.to_numeric(out["AppScore"], errors="coerce")
+    weight = pd.to_numeric(out[SCORE_WEIGHT], errors="coerce").fillna(0.0)
+    out["_ScoreWeighted"] = score.fillna(0.0) * weight
+    notes.append(f"AppScore: carried as an average weighted by "
+                 f"{SCORE_WEIGHT} ({int(score.notna().sum()):,} rows scored)")
+    return out
 
 
 # Charge-offs can only ever accumulate, so a cumulative charge-off column
@@ -197,11 +245,12 @@ VOTING_COLUMNS = ("UnitCO", "DollarCOBefore", "DollarCOAfter")
 def detect_cumulative(df, *, report=None):
     """Are the flow columns cumulative to date, or one month's worth?"""
     notes = report if report is not None else []
-    keys = cohort_keys(df)
+    keys = series_keys(df)
     if not keys:
         raise SchemaGap("no cohort columns found")
     ordered = df.sort_values(keys + ["MOB"])
     grouper = [ordered[k] for k in keys]
+
 
     def falls(col):
         s = pd.to_numeric(ordered[col], errors="coerce")
@@ -234,7 +283,7 @@ def detect_cumulative(df, *, report=None):
 def add_cumulative(df, *, cumulative=None, report=None):
     """Make running totals of the flow columns, whichever way they arrive."""
     notes = report if report is not None else []
-    keys = cohort_keys(df)
+    keys = series_keys(df)
     out = df.sort_values(keys + ["MOB"]).copy()
 
     if cumulative is None:
@@ -260,6 +309,8 @@ def add_cumulative(df, *, cumulative=None, report=None):
                        .reset_index(level=list(range(len(keys))), drop=True))
     notes.append(f"{AVG_REC}: running mean of Receivable across every month "
                  f"on books, read at 12 / 24 / 36")
+    notes.append("running totals and means taken per "
+                 + " x ".join(keys))
     return out
 
 
@@ -284,7 +335,13 @@ def aggregate(df, *, by=None, report=None):
                 if c in df.columns]
     out = (df.groupby(keys, dropna=False, observed=True)[measures]
              .sum().reset_index())
-    notes.append(f"grouped on {', '.join(dims)} x MOB -> {len(out):,} rows")
+    notes.append(f"grouped on {', '.join(dims)} x MOB: {len(df):,} rows -> "
+                 f"{len(out):,} ({len(df) / max(len(out), 1):,.1f} per group)")
+    lost = [c for c in df.columns
+            if c not in keys and c not in measures and c != YEAR]
+    if lost:
+        notes.append("collapsed by the grouping, not in the output: "
+                     + ", ".join(map(str, lost)))
     return out
 
 
@@ -312,6 +369,11 @@ def add_rates(df, *, dollar_co=None, report=None):
     if "ActiveCreditLine" in out.columns:
         out[AVG_LINE] = _div(_num(out, "ActiveCreditLine"), active)
         notes.append(f"{AVG_LINE} = ActiveCreditLine / ActiveAccounts")
+    if "_ScoreWeighted" in out.columns:
+        out[AVG_SCORE] = _div(_num(out, "_ScoreWeighted"),
+                              _num(out, SCORE_WEIGHT))
+        notes.append(f"{AVG_SCORE} = sum(AppScore x {SCORE_WEIGHT}) / "
+                     f"sum({SCORE_WEIGHT})")
     return out
 
 
@@ -327,7 +389,7 @@ def _div(num, den):
 
 
 OUTPUT_ORDER = [BOARDS, UNIT_DEN, AVG_REC, UNIT_RATE, DOLLAR_RATE, ROA,
-                AVG_LINE]
+                AVG_LINE, AVG_SCORE]
 
 
 def build(path, *, sheet=None, by=None, cumulative=None, dollar_co=None,
@@ -337,6 +399,7 @@ def build(path, *, sheet=None, by=None, cumulative=None, dollar_co=None,
     df = read_any(path, sheet)
     notes.append(f"{len(df):,} rows, {len(df.columns)} columns from {path}")
     df = resolve_columns(df, report=notes)
+    df = weight_score(df, report=notes)
     df = add_cumulative(df, cumulative=cumulative, report=notes)
     df = keep_year_mobs(df, report=notes)
     df = aggregate(df, by=by, report=notes)

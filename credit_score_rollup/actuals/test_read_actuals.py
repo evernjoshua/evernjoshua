@@ -16,11 +16,20 @@ COHORTS = [("2022-03", "3/31/2022", "<=600",   "$75", 300),
            ("2022-05", "5/31/2022", "640+",    "$99", 500)]
 
 
+SCORES = {"<=600": [563, 572, 581], "601-639": [605, 620],
+          "640+": [655, 670, 690]}
+
+
 def fixture(seed=4, mobs=40, cumulative=True):
-    """One row per cohort per month on books, as the extract comes."""
+    """One row per cohort per SCORE POINT per month on books.
+
+    The real extract splits each cohort by APPLICATIONCREDITSCORE, so several
+    rows share a vintage, band, fee and credit line and differ only by score.
+    """
     rng = np.random.default_rng(seed)
     rows = []
     for vintage, vdate, band, fee, line in COHORTS:
+      for score in SCORES[band]:
         boards = int(rng.integers(700, 1200))
         active, cum_unit, cum_dollar, cum_pretax = boards, 0, 0.0, 0.0
         for mob in range(1, mobs + 1):
@@ -34,7 +43,7 @@ def fixture(seed=4, mobs=40, cumulative=True):
             rows.append({
                 "VINTAGE": vintage, "VINTAGEDATE": vdate,
                 "ACCOUNT": "First Account", "SUBCHANNEL": "Digital",
-                "APPLICATIONCREDITSCORE": int(rng.integers(540, 700)),
+                "APPLICATIONCREDITSCORE": score,
                 "VANTAGERANGE": band, "ANNUALFEEGROUP": "$75/$99",
                 "FEE": fee, "ORIGINALCREDITLINE": line,
                 "MONTHSONBOOKS": mob,
@@ -74,6 +83,14 @@ def main():
     print("\nvalues found")
     print(ra.dimension_values(df).to_string(index=False))
 
+    # one row per score point: several rows per cohort-month
+    per_cohort = (len(raw) /
+                  raw.groupby(["VINTAGE", "VANTAGERANGE", "FEE",
+                               "ORIGINALCREDITLINE", "MONTHSONBOOKS"]).ngroups)
+    assert per_cohort > 1, per_cohort
+    print(f"\nextract grain: {per_cohort:.0f} score points per cohort-month")
+
+    df = ra.weight_score(df, report=log)
     df = ra.add_cumulative(df, report=log)
     df = ra.keep_year_mobs(df, report=log)
     df = ra.aggregate(df, report=log)
@@ -93,6 +110,17 @@ def main():
     assert np.isclose(r[ra.ROA],
                       r["Cumul. Pretax"] / r[ra.AVG_REC] / r["MOB"] * 12)
     assert np.isclose(r[ra.AVG_LINE], r["ActiveCreditLine"] / r["ActiveAccounts"])
+
+    # the score survives the grouping as an account-weighted average, and
+    # lands inside the range of the score points that went into it
+    assert ra.AVG_SCORE in df.columns, "credit score was dropped"
+    for _i, row in df.iterrows():
+        lo, hi = min(SCORES[row["VantageRange"]]), max(SCORES[row["VantageRange"]])
+        assert lo <= row[ra.AVG_SCORE] <= hi, (row["VantageRange"],
+                                               row[ra.AVG_SCORE], lo, hi)
+    # and the grouping says what it collapsed
+    assert any("collapsed by the grouping" in n and "AppScore" in n
+               for n in log), [n for n in log if "collapse" in n]
     assert (df[ra.UNIT_RATE] > 0).all() and (df[ra.UNIT_RATE] < 1).all()
 
     print("\nactuals by cohort and year")
@@ -101,10 +129,12 @@ def main():
               f" {r[ra.YEAR]}  unit C/O {r[ra.UNIT_RATE]:>7.2%}"
               f"  $ C/O {r[ra.DOLLAR_RATE]:>7.2%}"
               f"  ROA {r[ra.ROA]:>8.2%}"
-              f"  avg line ${r[ra.AVG_LINE]:>6,.0f}")
+              f"  avg line ${r[ra.AVG_LINE]:>6,.0f}"
+              f"  avg score {r[ra.AVG_SCORE]:>5.0f}")
 
     # ---- the same file written as monthly flows gives the same answers -----
-    monthly = ra.resolve_columns(fixture(cumulative=False), report=[])
+    monthly = ra.weight_score(
+        ra.resolve_columns(fixture(cumulative=False), report=[]), report=[])
     log2 = []
     m = ra.add_cumulative(monthly, report=log2)
     m = ra.add_rates(ra.aggregate(ra.keep_year_mobs(m, report=log2),

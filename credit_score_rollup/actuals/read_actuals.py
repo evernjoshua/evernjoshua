@@ -1,26 +1,29 @@
 """Read the actuals extract and shape it for the segment heat map.
 
-The file (columns_tables_lookup_*.xlsx / .csv) is one row per cohort per month
-on books, already aggregated, carrying the numerators the heat map needs:
+The extract carries these columns:
 
   VINTAGE, VINTAGEDATE          the cohort
-  ACCOUNT                       IGNORED - always "First Account"
-  SUBCHANNEL                    Digital
-  APPLICATIONCREDITSCORE
   VANTAGERANGE                  <=600 / 601-639 / 640+
-  ANNUALFEEGROUP                IGNORED - use FEE
   FEE, ORIGINALCREDITLINE
   MONTHSONBOOKS                 only 12, 24 and 36 are kept = Yr 1, 2, 3
   NEWACCOUNTS                   boards, on the booking month
   ENDINGRECEIVABLE              end-of-period gross receivables
   NET_UNIT_CO                   unit charge-offs
   UNWINDCOUNT
-  ACTIVEACCOUNTINDICATOR        active accounts - the unit C/O denominator
+  ACTIVEACCOUNTINDICATOR        active accounts
   NET_DOLLAR_CO_BEFORE_RECOV    dollar charge-offs, before recoveries
   NET_DOLLAR_CO_AFTER_RECOV     after recoveries
-  ACTIVECREDITLINE              total credit line on active accounts
-  THIRTYPLUS_UNIT, THIRTYPLUS_BAL, BUCKET_AMOUNT, GROSSREVENUE
+  GROSSREVENUE
   CF_PRETAXINCOME               pre-tax income after cost of funds
+
+Several rows still share a cohort and MOB - they were the credit-score split
+before that column was dropped - so they are summed together first.
+
+Columns the earlier extract had and this one does not (ACCOUNT, SUBCHANNEL,
+APPLICATIONCREDITSCORE, ANNUALFEEGROUP, ACTIVECREDITLINE, THIRTYPLUS_*,
+BUCKET_AMOUNT) are still recognised if they come back, and simply absent
+otherwise. ACTIVECREDITLINE is the one that costs a heat-map metric: without
+it there is no Avg Credit Line.
 """
 
 from __future__ import annotations
@@ -425,6 +428,28 @@ def _div(num, den):
 OUTPUT_ORDER = [BOARDS, UNIT_DEN, AVG_REC, UNIT_RATE, DOLLAR_RATE, ROA,
                 AVG_LINE]
 
+# What the heat map wants an actual for, and the column each one needs.
+HEATMAP_METRICS = {
+    "Booked Accts":   ("NewAccounts", BOARDS),
+    "Yr n Unit C/O":  ("UnitCO", UNIT_RATE),
+    "Yr n $ C/O":     ("DollarCOBefore", DOLLAR_RATE),
+    "Yr n ROA":       ("Pretax", ROA),
+    "Avg. Credit Line": ("ActiveCreditLine", AVG_LINE),
+}
+
+
+def coverage(df, *, report=None):
+    """Which heat-map metrics this file can supply, and which it cannot."""
+    notes = report if report is not None else []
+    have, lack = [], []
+    for metric, (needs, _col) in HEATMAP_METRICS.items():
+        (have if needs in df.columns else lack).append((metric, needs))
+    notes.append("heat-map metrics available: "
+                 + ", ".join(m for m, _ in have))
+    for metric, needs in lack:
+        notes.append(f"NOT AVAILABLE - {metric}: the file has no {needs}")
+    return dict(have=[m for m, _ in have], lack=[m for m, _ in lack])
+
 
 def build(path, *, sheet=None, by=None, cumulative=None, dollar_co=None,
           unit_denominator=None, report=None):
@@ -433,6 +458,7 @@ def build(path, *, sheet=None, by=None, cumulative=None, dollar_co=None,
     df = read_any(path, sheet)
     notes.append(f"{len(df):,} rows, {len(df.columns)} columns from {path}")
     df = resolve_columns(df, report=notes)
+    coverage(df, report=notes)
     df = collapse_to_cohort(df, report=notes)
     df = add_cumulative(df, cumulative=cumulative, report=notes)
     df = keep_year_mobs(df, report=notes)

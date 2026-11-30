@@ -11,20 +11,22 @@ the cells in order. `read_actuals.py` is the same code as a module, with
 | Unit Charge-Off Rate | cumulative `NET_UNIT_CO` / booked accounts less unwinds |
 | Dollar Charge-Off Rate | cumulative `NET_DOLLAR_CO_BEFORE_RECOV` / average `ENDINGRECEIVABLE` |
 | ROA | (cumulative `CF_PRETAXINCOME` / average receivables) / MOB x 12 |
-| Avg Credit Line | `ACTIVECREDITLINE` / `ACTIVEACCOUNTINDICATOR` |
 | Booked Accounts | `NEWACCOUNTS` |
 
-Only MOB 12, 24 and 36 are kept, as Yr 1, Yr 2 and Yr 3. `ACCOUNT`,
-`ANNUALFEEGROUP` and `APPLICATIONCREDITSCORE` are ignored. Names are matched ignoring case, spaces,
+Only MOB 12, 24 and 36 are kept, as Yr 1, Yr 2 and Yr 3.
+
+**Avg. Credit Line is not available.** It needs `ACTIVECREDITLINE`, which the
+trimmed extract no longer carries. `coverage()` says so on every run, and the
+heat map will have to leave that column's Actual blank. Names are matched ignoring case, spaces,
 underscores and punctuation.
 
 ## The extract's grain
 
-The file is **one row per credit-score point**: several rows share a vintage,
-band, fee and credit line and differ only by `APPLICATIONCREDITSCORE`.
+The cohort is `VINTAGE x VINTAGEDATE x VANTAGERANGE x FEE x
+ORIGINALCREDITLINE`, which is the heat map's join key.
 
-`APPLICATIONCREDITSCORE` is ignored - `VANTAGERANGE` is the band that
-matters - and `collapse_to_cohort` sums those rows together **before**
+Several rows still share a cohort and MOB - they were the credit-score split
+before that column was dropped - and `collapse_to_cohort` sums them **before**
 anything walks across MOB. That leaves one clean month-on-month series per
 cohort, which the running totals and the cumulative-or-monthly test need.
 

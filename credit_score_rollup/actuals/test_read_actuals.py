@@ -2,34 +2,29 @@
 import numpy as np, pandas as pd, read_actuals as ra
 
 # The header row as the workbook spells it.
-HEADERS = ["VINTAGE", "VINTAGEDATE", "ACCOUNT", "SUBCHANNEL",
-           "APPLICATIONCREDITSCORE", "VANTAGERANGE", "ANNUALFEEGROUP", "FEE",
+# The trimmed extract, exactly as the workbook now has it.
+HEADERS = ["VINTAGE", "VINTAGEDATE", "VANTAGERANGE", "FEE",
            "ORIGINALCREDITLINE", "MONTHSONBOOKS", "NEWACCOUNTS",
            "ENDINGRECEIVABLE", "NET_UNIT_CO", "UNWINDCOUNT",
            "ACTIVEACCOUNTINDICATOR", "NET_DOLLAR_CO_BEFORE_RECOV",
-           "NET_DOLLAR_CO_AFTER_RECOV", "ACTIVECREDITLINE", "THIRTYPLUS_UNIT",
-           "THIRTYPLUS_BAL", "BUCKET_AMOUNT", "GROSSREVENUE",
-           "CF_PRETAXINCOME"]
+           "NET_DOLLAR_CO_AFTER_RECOV", "GROSSREVENUE", "CF_PRETAXINCOME"]
 
 COHORTS = [("2022-03", "3/31/2022", "<=600",   "$75", 300),
            ("2022-05", "5/31/2022", "601-639", "$75", 300),
            ("2022-05", "5/31/2022", "640+",    "$99", 500)]
 
 
-SCORES = {"<=600": [563, 572, 581], "601-639": [605, 620],
-          "640+": [655, 670, 690]}
+# The score column is gone but its rows remain, so a cohort-month still has
+# several rows in the file.
+SLICES = {"<=600": 3, "601-639": 2, "640+": 3}
 
 
 def fixture(seed=4, mobs=40, cumulative=True, hazard=0.004):
-    """One row per cohort per SCORE POINT per month on books.
-
-    The real extract splits each cohort by APPLICATIONCREDITSCORE, so several
-    rows share a vintage, band, fee and credit line and differ only by score.
-    """
+    """Several rows per cohort per month on books, as the extract comes."""
     rng = np.random.default_rng(seed)
     rows = []
     for vintage, vdate, band, fee, line in COHORTS:
-      for score in SCORES[band]:
+      for _slice in range(SLICES[band]):
         boards = int(rng.integers(700, 1200))
         active, cum_unit, cum_dollar, cum_pretax = boards, 0, 0.0, 0.0
         for mob in range(1, mobs + 1):
@@ -42,9 +37,7 @@ def fixture(seed=4, mobs=40, cumulative=True, hazard=0.004):
             cum_pretax += pretax
             rows.append({
                 "VINTAGE": vintage, "VINTAGEDATE": vdate,
-                "ACCOUNT": "First Account", "SUBCHANNEL": "Digital",
-                "APPLICATIONCREDITSCORE": score,
-                "VANTAGERANGE": band, "ANNUALFEEGROUP": "$75/$99",
+                "VANTAGERANGE": band,
                 "FEE": fee, "ORIGINALCREDITLINE": line,
                 "MONTHSONBOOKS": mob,
                 "NEWACCOUNTS": boards if mob == 1 else 0,
@@ -56,10 +49,6 @@ def fixture(seed=4, mobs=40, cumulative=True, hazard=0.004):
                     cum_dollar if cumulative else dollar,
                 "NET_DOLLAR_CO_AFTER_RECOV":
                     (cum_dollar if cumulative else dollar) * 0.73,
-                "ACTIVECREDITLINE": active * line * 1.6,
-                "THIRTYPLUS_UNIT": int(active * 0.22),
-                "THIRTYPLUS_BAL": active * 80.0,
-                "BUCKET_AMOUNT": active * 260.0,
                 "GROSSREVENUE": active * 30.0,
                 "CF_PRETAXINCOME": cum_pretax if cumulative else pretax,
             })
@@ -74,17 +63,25 @@ def main():
     cmap = ra.column_map(raw)
     print("column map")
     print(cmap.to_string(index=False))
-    gone = cmap[cmap["column in your file"] == "- MISSING -"]["used as"].tolist()
-    assert gone == ["Campaign"], gone      # the only one the file lacks
-    # the credit score is dropped on read, like ACCOUNT
-    assert cmap.loc[cmap["column in your file"] == "APPLICATIONCREDITSCORE",
-                    "used as"].iloc[0] == "- ignored"
+    gone = set(cmap[cmap["column in your file"] == "- MISSING -"]["used as"])
+    # AppScore is not here: it is in IGNORE, not ALIASES, so it never shows
+    # up as a column the code wanted and could not find
+    assert gone == {"Campaign", "Subchannel", "ActiveCreditLine",
+                    "ThirtyPlusUnit", "ThirtyPlusBal", "BucketAmount"}, gone
+    assert not (cmap["used as"] == "- not used").any(), \
+        cmap[cmap["used as"] == "- not used"]
 
     log = []
     df = ra.resolve_columns(raw, report=log)
-    assert "ACCOUNT" not in df.columns and "ANNUALFEEGROUP" not in df.columns
-    assert not [c for c in df.columns if "score" in str(c).lower()], \
-        [c for c in df.columns if "score" in str(c).lower()]
+    assert not [c for c in df.columns if "score" in str(c).lower()]
+    # the cohort grain is exactly the heat map's join key
+    assert ra.cohort_keys(df) == ["Vintage", "VintageDate", "VantageRange",
+                                  "AnnualFee", "CreditLine"], ra.cohort_keys(df)
+
+    cov = ra.coverage(df, report=log)
+    assert cov["lack"] == ["Avg. Credit Line"], cov
+    assert set(cov["have"]) == {"Booked Accts", "Yr n Unit C/O",
+                                "Yr n $ C/O", "Yr n ROA"}, cov
     print("\nvalues found")
     print(ra.dimension_values(df).to_string(index=False))
 
@@ -93,7 +90,7 @@ def main():
                   raw.groupby(["VINTAGE", "VANTAGERANGE", "FEE",
                                "ORIGINALCREDITLINE", "MONTHSONBOOKS"]).ngroups)
     assert per_cohort > 1, per_cohort
-    print(f"\nextract grain: {per_cohort:.0f} score points per cohort-month")
+    print(f"\nextract grain: {per_cohort:.1f} rows per cohort-month")
 
     # the score points are summed away before anything walks across MOB
     before = len(df)
@@ -121,7 +118,7 @@ def main():
                       r["Cumul. DollarCOBefore"] / r[ra.AVG_REC])
     assert np.isclose(r[ra.ROA],
                       r["Cumul. Pretax"] / r[ra.AVG_REC] / r["MOB"] * 12)
-    assert np.isclose(r[ra.AVG_LINE], r["ActiveCreditLine"] / r["ActiveAccounts"])
+    assert ra.AVG_LINE not in df.columns, "no ACTIVECREDITLINE in this file"
 
     # nothing score-shaped survives
     assert not [c for c in df.columns if "score" in str(c).lower()]
@@ -135,7 +132,7 @@ def main():
               f" {r[ra.YEAR]}  unit C/O {r[ra.UNIT_RATE]:>7.2%}"
               f"  $ C/O {r[ra.DOLLAR_RATE]:>7.2%}"
               f"  ROA {r[ra.ROA]:>8.2%}"
-              f"  avg line ${r[ra.AVG_LINE]:>6,.0f}")
+              )
 
     # ---- the same file written as monthly flows gives the same answers -----
     monthly = ra.collapse_to_cohort(

@@ -1,25 +1,26 @@
-"""Read the supplied actuals CSV and shape it for the segment heat map.
+"""Read the actuals extract and shape it for the segment heat map.
 
-The P&L is computed upstream now, so this file is already slim: one row per
-cohort per month on book, carrying the numerators the heat map needs rather
-than the ledger they came from.
+The file (columns_tables_lookup_*.xlsx / .csv) is one row per cohort per month
+on books, already aggregated, carrying the numerators the heat map needs:
 
-Columns, as described:
-
-  acquisition segment              Credit Karma, Experian, ... - the campaign
-  vintage, vintage date            the cohort
-  account, account number          IGNORED - always "First Account" or null
-  subchannel                       all Digital
-  application credit score
-  vantage range                    drives the heat map's <=600 / 601-639 / 640+
-  annual fee group                 IGNORED - use annual fee
-  annual fee, original credit line
-  month on book                    only 12, 24 and 36 are kept = Yr 1, 2, 3
-  new accounts                     total new accounts (boards)
-  net unit charge off              numerator of the unit charge-off rate
-  unwinds count
-  net dollar                       numerator of the dollar charge-off rate
-  cf pretax minus cost of funds    the last column
+  VINTAGE, VINTAGEDATE          the cohort
+  ACCOUNT                       IGNORED - always "First Account"
+  SUBCHANNEL                    Digital
+  APPLICATIONCREDITSCORE
+  VANTAGERANGE                  <=600 / 601-639 / 640+
+  ANNUALFEEGROUP                IGNORED - use FEE
+  FEE, ORIGINALCREDITLINE
+  MONTHSONBOOKS                 only 12, 24 and 36 are kept = Yr 1, 2, 3
+  NEWACCOUNTS                   boards, on the booking month
+  ENDINGRECEIVABLE              end-of-period gross receivables
+  NET_UNIT_CO                   unit charge-offs
+  UNWINDCOUNT
+  ACTIVEACCOUNTINDICATOR        active accounts - the unit C/O denominator
+  NET_DOLLAR_CO_BEFORE_RECOV    dollar charge-offs, before recoveries
+  NET_DOLLAR_CO_AFTER_RECOV     after recoveries
+  ACTIVECREDITLINE              total credit line on active accounts
+  THIRTYPLUS_UNIT, THIRTYPLUS_BAL, BUCKET_AMOUNT, GROSSREVENUE
+  CF_PRETAXINCOME               pre-tax income after cost of funds
 """
 
 from __future__ import annotations
@@ -30,73 +31,76 @@ import pandas as pd
 
 # ------------------------------------------------------------- the schema --
 # canonical name -> the spellings it may arrive under. Matching ignores case,
-# spaces, underscores and punctuation, so "Net Unit Charge Off",
-# "net_unit_chargeoff" and "NetUnitChargeOff" all land on the same column.
+# spaces, underscores and punctuation.
 ALIASES = {
-    # Acquisition segment says whether a row is Credit Karma, Experian and so
-    # on. It is what matches a row to a workbook tab.
-    "Campaign":       ["acquisition segment", "acquisitionsegment",
-                       "acq segment", "acquisition", "acquisitions",
-                       "campaign", "brand", "branding", "source", "partner",
-                       "acquisition source", "marketing source"],
-    "Vintage":        ["vintage"],
-    "VintageDate":    ["vintage date", "vintagedate"],
-    "Subchannel":     ["subchannel", "sub channel"],
-    "AppCreditScore": ["application credit score", "app credit score",
-                       "applicationcreditscore"],
-    "VantageRange":   ["vantage range", "vantagerange", "vantage band"],
-    "AnnualFee":      ["annual fee", "annualfee", "fee"],
-    "OriginalCreditLine": ["original credit line", "originalcreditline",
-                           "orig credit line"],
-    "MOB":            ["month on book", "months on book", "months on books",
-                       "monthonbook", "monthsonbooks", "mob"],
-    "NewAccounts":    ["new accounts", "newaccounts", "total new accounts",
-                       "boards"],
-    "NetUnitChargeOff": ["net unit charge off", "net unit chargeoff",
-                         "netunitchargeoff", "net unit c/o", "net unit co"],
-    "UnwindCount":    ["unwinds count", "unwind count", "unwindcount",
-                       "unwinds", "unwind"],
-    "NetDollar":      ["net dollar", "netdollar", "net dollar charge off",
-                       "net dollars"],
-    # The denominator of both the dollar charge-off rate and the ROA.
-    "Receivables":    ["average gross receivables", "avg gross receivables",
-                       "avg receivables", "average receivables",
-                       "gross receivables", "ending receivable",
-                       "endingreceivable", "receivables", "balance",
-                       "ending balance"],
-    "PretaxLessCoF":  ["cf pretax minus cost of funds",
-                       "cf pretax less cost of funds",
-                       "cfpretaxminuscostoffunds", "cf pretax - cost of funds",
-                       "pretax minus cost of funds"],
+    # Optional. Says whether a row is Credit Karma, Experian, Sunoco and so on.
+    # Without it the whole file is treated as one campaign.
+    "Campaign":    ["acquisition segment", "acquisitionsegment", "acq segment",
+                    "acquisition", "acquisitions", "campaign", "brand",
+                    "branding", "source", "partner"],
+    "Vintage":     ["vintage"],
+    "VintageDate": ["vintagedate", "vintage date"],
+    "Subchannel":  ["subchannel", "sub channel"],
+    "AppScore":    ["applicationcreditscore", "application credit score"],
+    "VantageRange": ["vantagerange", "vantage range", "vantage band"],
+    "AnnualFee":   ["fee", "annualfee", "annual fee"],
+    "CreditLine":  ["originalcreditline", "original credit line"],
+    "MOB":         ["monthsonbooks", "months on books", "month on book", "mob"],
+    "NewAccounts": ["newaccounts", "new accounts", "boards"],
+    "Receivable":  ["endingreceivable", "ending receivable",
+                    "gross receivables"],
+    "UnitCO":      ["net_unit_co", "net unit co", "net unit charge off",
+                    "netunitco"],
+    "UnwindCount": ["unwindcount", "unwinds count", "unwind count", "unwinds"],
+    "ActiveAccounts": ["activeaccountindicator", "active account indicator",
+                       "active accounts"],
+    "DollarCOBefore": ["net_dollar_co_before_recov",
+                       "net dollar co before recov", "net dollar"],
+    "DollarCOAfter":  ["net_dollar_co_after_recov",
+                       "net dollar co after recov"],
+    "ActiveCreditLine": ["activecreditline", "active credit line"],
+    "ThirtyPlusUnit": ["thirtyplus_unit", "thirtyplus unit"],
+    "ThirtyPlusBal":  ["thirtyplus_bal", "thirtyplus bal"],
+    "BucketAmount":   ["bucket_amount", "bucket amount"],
+    "GrossRevenue":   ["grossrevenue", "gross revenue"],
+    "Pretax":      ["cf_pretaxincome", "cf pretaxincome", "cf pretax income",
+                    "cf pretax minus cost of funds", "pretax income"],
 }
 
-# Named by the brief as not to be used.
-IGNORE = ["account", "account number", "accountnumber", "annual fee group",
-          "annualfeegroup"]
+# Named as not to be used.
+IGNORE = ["account", "accountnumber", "account number", "annualfeegroup",
+          "annual fee group"]
 
-# Only these months on book are kept, and this is what each one means.
+# Only these months on books are kept, and this is what each one means.
 MOB_YEARS = {12: "Yr 1", 24: "Yr 2", 36: "Yr 3"}
 
-# The cohort. Anything not here and not a measure is carried but not grouped on.
+# The cohort. Anything else numeric is summed; anything else text is dropped.
 DIMENSIONS = ["Campaign", "Vintage", "VintageDate", "Subchannel",
-              "VantageRange", "AnnualFee", "OriginalCreditLine"]
-AVG_REC = "Avg Gross Receivables"
-MEASURES = ["NewAccounts", "NetUnitChargeOff", "UnwindCount", "NetDollar",
-            "PretaxLessCoF", AVG_REC]
+              "VantageRange", "AnnualFee", "CreditLine"]
+MEASURES = ["NewAccounts", "Receivable", "UnitCO", "UnwindCount",
+            "ActiveAccounts", "DollarCOBefore", "DollarCOAfter",
+            "ActiveCreditLine", "ThirtyPlusUnit", "ThirtyPlusBal",
+            "BucketAmount", "GrossRevenue", "Pretax"]
+
+# Which dollar charge-off column stands behind the $ C/O rate. The spec says
+# "cumulative net charge off BEFORE recoveries"; "DollarCOAfter" is the other.
+DOLLAR_CO = "DollarCOBefore"
+
+# Are UnitCO / DollarCO* / Pretax already cumulative to that MOB, or one
+# month's worth? "auto" works it out from the data and says which.
+CUMULATIVE = "auto"
 
 # Output names
-BOARDS       = "Booked Accounts"
-UNIT_DEN     = "Unit C/O Denominator"
-UNIT_RATE    = "Unit Charge-Off Rate"
-DOLLAR_RATE  = "Dollar Charge-Off Rate"
-ROA          = "ROA"
-YEAR         = "Year"
-
-
-# True  - the receivables column is already the average to date at that MOB
-# False - it is the end-of-period balance, so the average is taken across every
-#         month on book up to 12 / 24 / 36, before those rows are selected
-RECEIVABLES_IS_AVERAGE = False
+AVG_REC    = "Avg Gross Receivables"
+BOARDS     = "Booked Accounts"
+UNIT_DEN   = "Unit C/O Denominator"
+UNIT_RATE  = "Unit Charge-Off Rate"
+DOLLAR_RATE = "Dollar Charge-Off Rate"
+ROA        = "ROA"
+AVG_LINE   = "Avg Credit Line"
+YEAR       = "Year"
+CUM = {c: f"Cumul. {c}" for c in ("UnitCO", "DollarCOBefore", "DollarCOAfter",
+                                  "Pretax")}
 
 
 class SchemaGap(Exception):
@@ -107,17 +111,34 @@ def _key(name):
     return re.sub(r"[^a-z0-9]", "", str(name).lower())
 
 
-_LOOKUP = {_key(a): canon for canon, aliases in ALIASES.items()
-           for a in aliases}
+_LOOKUP = {_key(a): canon for canon, al in ALIASES.items() for a in al}
 _IGNORE = {_key(c) for c in IGNORE}
 
 
-def resolve_columns(df, *, report=None):
-    """Rename the file's columns to canonical names and drop the ignored ones.
+def read_any(path, sheet=None):
+    """Read the extract, whether it is a CSV or a workbook."""
+    if str(path).lower().endswith((".xlsx", ".xlsm", ".xls")):
+        return pd.read_excel(path, sheet_name=sheet or 0)
+    return pd.read_csv(path, low_memory=False)
 
-    Returns the renamed frame. Columns that match nothing are kept under their
-    own name and listed in the report.
-    """
+
+def column_map(df):
+    """Every column in the file beside the name it resolved to."""
+    rows = []
+    for col in df.columns:
+        k = _key(col)
+        used = ("- ignored" if k in _IGNORE
+                else _LOOKUP.get(k, "- not used"))
+        rows.append({"column in your file": col, "used as": used})
+    found = {r["used as"] for r in rows}
+    for canon in ALIASES:
+        if canon not in found:
+            rows.append({"column in your file": "- MISSING -", "used as": canon})
+    return pd.DataFrame(rows)
+
+
+def resolve_columns(df, *, report=None):
+    """Rename to canonical names and drop the ignored columns."""
     notes = report if report is not None else []
     rename, ignored, unknown = {}, [], []
     for col in df.columns:
@@ -128,7 +149,6 @@ def resolve_columns(df, *, report=None):
             rename[col] = _LOOKUP[k]
         else:
             unknown.append(col)
-
     out = df.drop(columns=ignored).rename(columns=rename)
     dupes = [c for c in out.columns if list(out.columns).count(c) > 1]
     if dupes:
@@ -137,77 +157,24 @@ def resolve_columns(df, *, report=None):
     if ignored:
         notes.append("ignored as instructed: " + ", ".join(map(str, ignored)))
     if unknown:
-        notes.append(f"{len(unknown)} columns not named in the brief, carried "
-                     f"as they are: " + ", ".join(map(str, unknown)))
-    missing = [c for c in ALIASES if c not in out.columns]
+        notes.append(f"{len(unknown)} columns not used: "
+                     + ", ".join(map(str, unknown)))
+    required = ["MOB", "UnitCO", "ActiveAccounts", "Receivable", "Pretax"]
+    missing = [c for c in required if c not in out.columns]
     if missing:
-        notes.append("NOT FOUND in the file: " + ", ".join(missing))
+        raise SchemaGap("required columns not found: " + ", ".join(missing))
+    if "Campaign" not in out.columns:
+        notes.append("no campaign column - the whole file is treated as one "
+                     "campaign. Add its spelling to ALIASES['Campaign'] if "
+                     "there is one.")
     return out
-
-
-def add_avg_receivables(df, *, already_average=None, report=None):
-    """Average gross receivables to date - the denominator of both rates.
-
-    This runs BEFORE the MOB 12/24/36 rows are selected. An average to date is
-    taken over every month up to that point, so months 1-11 have to still be
-    in the frame when it is computed.
-    """
-    notes = report if report is not None else []
-    if already_average is None:
-        already_average = RECEIVABLES_IS_AVERAGE
-    if "Receivables" not in df.columns:
-        notes.append(f"NOT FOUND - no receivables column, so {DOLLAR_RATE} and "
-                     f"{ROA} cannot be computed. Name it in ALIASES.")
-        return df
-    out = df.copy()
-    rec = pd.to_numeric(out["Receivables"], errors="coerce").fillna(0.0)
-    if already_average:
-        out[AVG_REC] = rec
-        notes.append(f"{AVG_REC}: taken from the file as supplied")
-        return out
-
-    dims = [c for c in DIMENSIONS if c in out.columns]
-    mob = pd.to_numeric(out["MOB"], errors="coerce")
-    out = out.assign(_rec=rec, _mob=mob).sort_values(dims + ["_mob"])
-    out[AVG_REC] = (out.groupby(dims, dropna=False, observed=True)["_rec"]
-                       .expanding().mean()
-                       .reset_index(level=list(range(len(dims))), drop=True))
-    out = out.drop(columns=["_rec", "_mob"])
-    notes.append(f"{AVG_REC}: running mean of Receivables across every month "
-                 f"on book, read at 12 / 24 / 36")
-    return out
-
-
-def column_map(df):
-    """Every column in the file beside the name it resolved to.
-
-    The way to check a file without sending it anywhere: run this and read the
-    "used as" column.
-    """
-    rows = []
-    for col in df.columns:
-        k = _key(col)
-        if k in _IGNORE:
-            used = "- ignored"
-        elif k in _LOOKUP:
-            used = _LOOKUP[k]
-        else:
-            used = "- not used"
-        rows.append({"column in your file": col, "used as": used})
-    found = {r["used as"] for r in rows}
-    for canon in ALIASES:
-        if canon not in found:
-            rows.append({"column in your file": "- MISSING -", "used as": canon})
-    return pd.DataFrame(rows)
 
 
 def dimension_values(df, *, limit=12):
-    """The distinct values of each cohort column, to eyeball against the
+    """The distinct values of each cohort column, to check against the
     workbook's tab names."""
     rows = []
-    for c in DIMENSIONS + ["MOB"]:
-        if c not in df.columns:
-            continue
+    for c in [d for d in DIMENSIONS if d in df.columns] + ["MOB"]:
         vals = df[c].dropna().unique()
         shown = ", ".join(map(str, sorted(map(str, vals))[:limit]))
         rows.append({"column": c, "distinct": len(vals),
@@ -215,80 +182,142 @@ def dimension_values(df, *, limit=12):
     return pd.DataFrame(rows)
 
 
+def cohort_keys(df):
+    return [c for c in DIMENSIONS if c in df.columns]
+
+
+# Charge-offs can only ever accumulate, so a cumulative charge-off column
+# never falls as MOB rises. Pre-tax income is NOT like that - a cumulative
+# pre-tax figure falls in any loss-making month - so it gets no vote and
+# follows whatever the charge-off columns say. They come out of the same
+# pipeline, so they are cumulative or monthly together.
+VOTING_COLUMNS = ("UnitCO", "DollarCOBefore", "DollarCOAfter")
+
+
+def detect_cumulative(df, *, report=None):
+    """Are the flow columns cumulative to date, or one month's worth?"""
+    notes = report if report is not None else []
+    keys = cohort_keys(df)
+    if not keys:
+        raise SchemaGap("no cohort columns found")
+    ordered = df.sort_values(keys + ["MOB"])
+    grouper = [ordered[k] for k in keys]
+
+    def falls(col):
+        s = pd.to_numeric(ordered[col], errors="coerce")
+        d = s.groupby(grouper, dropna=False).diff()
+        return int((d < -1e-9).sum()), int(d.notna().sum())
+
+    votes = {}
+    for col in VOTING_COLUMNS:
+        if col not in df.columns:
+            continue
+        down, total = falls(col)
+        if total == 0:
+            continue
+        votes[col] = down == 0
+        notes.append(f"{col}: falls on {down} of {total:,} month-on-month "
+                     f"steps -> {'cumulative' if down == 0 else 'monthly'}")
+    if "Pretax" in df.columns:
+        down, total = falls("Pretax")
+        notes.append(f"Pretax: falls on {down} of {total:,} steps - not used "
+                     f"to decide, since cumulative pre-tax falls in a "
+                     f"loss-making month")
+    if not votes:
+        raise SchemaGap("no charge-off column to judge cumulative-ness from")
+    if len(set(votes.values())) > 1:
+        notes.append(f"WARNING - the charge-off columns disagree: {votes}. "
+                     f"Set CUMULATIVE to True or False by hand.")
+    return votes
+
+
+def add_cumulative(df, *, cumulative=None, report=None):
+    """Make running totals of the flow columns, whichever way they arrive."""
+    notes = report if report is not None else []
+    keys = cohort_keys(df)
+    out = df.sort_values(keys + ["MOB"]).copy()
+
+    if cumulative is None:
+        cumulative = CUMULATIVE
+    if cumulative == "auto":
+        found = detect_cumulative(out, report=notes)
+        already = all(found.values())
+        notes.append(f"treating the flow columns as "
+                     f"{'already cumulative' if already else 'monthly'}")
+    else:
+        already = bool(cumulative)
+
+    g = [out[k] for k in keys]
+    for col in ("UnitCO", "DollarCOBefore", "DollarCOAfter", "Pretax"):
+        if col not in out.columns:
+            continue
+        s = pd.to_numeric(out[col], errors="coerce").fillna(0.0)
+        out[CUM[col]] = s if already else s.groupby(g).cumsum()
+
+    # average end-of-period gross receivables, to date
+    rec = pd.to_numeric(out["Receivable"], errors="coerce").fillna(0.0)
+    out[AVG_REC] = (rec.groupby(g).expanding().mean()
+                       .reset_index(level=list(range(len(keys))), drop=True))
+    notes.append(f"{AVG_REC}: running mean of Receivable across every month "
+                 f"on books, read at 12 / 24 / 36")
+    return out
+
+
 def keep_year_mobs(df, *, report=None):
     """Keep only MOB 12, 24 and 36, and label each Yr 1 / Yr 2 / Yr 3."""
     notes = report if report is not None else []
-    if "MOB" not in df.columns:
-        raise SchemaGap("no month-on-book column found")
     mob = pd.to_numeric(df["MOB"], errors="coerce")
-    keep = mob.isin(MOB_YEARS)
-    out = df[keep].copy()
-    out["MOB"] = mob[keep].astype(int)
+    out = df[mob.isin(MOB_YEARS)].copy()
+    out["MOB"] = pd.to_numeric(out["MOB"]).astype(int)
     out[YEAR] = out["MOB"].map(MOB_YEARS)
     notes.append(f"kept {len(out):,} of {len(df):,} rows at MOB "
                  f"{', '.join(map(str, MOB_YEARS))}")
-    dropped = sorted(set(mob.dropna().astype(int)) - set(MOB_YEARS))
-    if dropped:
-        notes.append(f"other months on book in the file: "
-                     f"{', '.join(map(str, dropped[:12]))}"
-                     + (" ..." if len(dropped) > 12 else ""))
     return out
 
 
 def aggregate(df, *, by=None, report=None):
-    """Sum the measures to one row per cohort x year."""
+    """Sum to one row per cohort x year."""
     notes = report if report is not None else []
-    dims = [c for c in (by or DIMENSIONS) if c in df.columns]
-    if not dims:
-        raise SchemaGap("none of the cohort columns are in the file")
+    dims = [c for c in (by or cohort_keys(df)) if c in df.columns]
     keys = dims + ["MOB", YEAR]
-    measures = [c for c in MEASURES if c in df.columns]
+    measures = [c for c in MEASURES + list(CUM.values()) + [AVG_REC]
+                if c in df.columns]
     out = (df.groupby(keys, dropna=False, observed=True)[measures]
              .sum().reset_index())
     notes.append(f"grouped on {', '.join(dims)} x MOB -> {len(out):,} rows")
-    lost = [c for c in df.columns if c not in keys and c not in measures]
-    if lost:
-        notes.append("dropped by the grouping (neither a cohort column nor a "
-                     "measure): " + ", ".join(map(str, lost)))
     return out
 
 
-def add_rates(df, *, report=None):
-    """The heat map's measures.
-
-      Unit Charge-Off Rate   net unit charge-off / (new accounts - unwinds)
-      Dollar Charge-Off Rate net dollar / average gross receivables
-      ROA                    (cf pretax less cost of funds
-                              / average gross receivables) / MOB x 12
-    """
+def add_rates(df, *, dollar_co=None, report=None):
+    """The measures the heat map reads."""
     notes = report if report is not None else []
     out = df.copy()
+    dollar_co = dollar_co or DOLLAR_CO
+
     boards = _num(out, "NewAccounts")
-
+    active = _num(out, "ActiveAccounts")
     out[BOARDS] = boards
-    out[UNIT_DEN] = boards - _num(out, "UnwindCount")
-    out[UNIT_RATE] = _div(_num(out, "NetUnitChargeOff"), out[UNIT_DEN])
-    notes.append(f"{UNIT_RATE} = NetUnitChargeOff / (NewAccounts - UnwindCount)")
+    out[UNIT_DEN] = active
+    out[UNIT_RATE] = _div(_num(out, CUM["UnitCO"]), active)
+    notes.append(f"{UNIT_RATE} = cumulative UnitCO / ActiveAccounts")
 
-    if AVG_REC not in out.columns:
-        notes.append(f"no {AVG_REC}, so {DOLLAR_RATE} and {ROA} are blank")
-        out[DOLLAR_RATE] = pd.Series(pd.NA, index=out.index, dtype="Float64")
-        out[ROA] = pd.Series(pd.NA, index=out.index, dtype="Float64")
-        return out
-
-    avg_rec = _num(out, AVG_REC)
-    out[DOLLAR_RATE] = _div(_num(out, "NetDollar"), avg_rec)
-    notes.append(f"{DOLLAR_RATE} = NetDollar / {AVG_REC}")
+    out[DOLLAR_RATE] = _div(_num(out, CUM[dollar_co]), _num(out, AVG_REC))
+    notes.append(f"{DOLLAR_RATE} = cumulative {dollar_co} / {AVG_REC}")
 
     mob = pd.to_numeric(out["MOB"], errors="coerce")
-    out[ROA] = _div(_num(out, "PretaxLessCoF"), avg_rec) / mob.where(mob > 0) * 12
-    notes.append(f"{ROA} = (PretaxLessCoF / {AVG_REC}) / MOB x 12")
+    out[ROA] = _div(_num(out, CUM["Pretax"]), _num(out, AVG_REC)) \
+        / mob.where(mob > 0) * 12
+    notes.append(f"{ROA} = (cumulative Pretax / {AVG_REC}) / MOB x 12")
+
+    if "ActiveCreditLine" in out.columns:
+        out[AVG_LINE] = _div(_num(out, "ActiveCreditLine"), active)
+        notes.append(f"{AVG_LINE} = ActiveCreditLine / ActiveAccounts")
     return out
 
 
 def _num(df, name):
     if name not in df.columns:
-        raise SchemaGap(f"{name} is not in the file")
+        raise SchemaGap(f"{name} is not in the frame")
     return pd.to_numeric(df[name], errors="coerce").fillna(0.0)
 
 
@@ -297,19 +326,23 @@ def _div(num, den):
     return num / den.where(den.notna() & (den != 0))
 
 
-def build(csv_path, *, by=None, receivables_is_average=None, report=None):
-    """Read the actuals CSV and return one row per cohort per year.
+OUTPUT_ORDER = [BOARDS, UNIT_DEN, AVG_REC, UNIT_RATE, DOLLAR_RATE, ROA,
+                AVG_LINE]
 
-    The order matters: the average receivables are taken across every month on
-    book, so that happens before the 12 / 24 / 36 rows are selected.
-    """
+
+def build(path, *, sheet=None, by=None, cumulative=None, dollar_co=None,
+          report=None):
+    """Read the extract and return one row per cohort per year."""
     notes = report if report is not None else []
-    df = pd.read_csv(csv_path, low_memory=False)
-    notes.append(f"{len(df):,} rows, {len(df.columns)} columns from {csv_path}")
+    df = read_any(path, sheet)
+    notes.append(f"{len(df):,} rows, {len(df.columns)} columns from {path}")
     df = resolve_columns(df, report=notes)
-    df = add_avg_receivables(df, already_average=receivables_is_average,
-                             report=notes)
+    df = add_cumulative(df, cumulative=cumulative, report=notes)
     df = keep_year_mobs(df, report=notes)
     df = aggregate(df, by=by, report=notes)
-    df = add_rates(df, report=notes)
-    return df
+    df = add_rates(df, dollar_co=dollar_co, report=notes)
+    cols = ([c for c in DIMENSIONS if c in df.columns] + ["MOB", YEAR]
+            + [c for c in OUTPUT_ORDER if c in df.columns]
+            + [c for c in CUM.values() if c in df.columns]
+            + [c for c in MEASURES if c in df.columns])
+    return df[list(dict.fromkeys(cols))]

@@ -1,40 +1,47 @@
 # Actuals for the segment heat map
 
-`../05_actuals.ipynb` is self-contained - open it where the CSV is and run the
-cells in order. `read_actuals.py` is the same code as a module, with
-`test_read_actuals.py` exercising it against a synthetic file.
+`../05_actuals.ipynb` is self-contained - open it where the extract is and run
+the cells in order. `read_actuals.py` is the same code as a module, with
+`test_read_actuals.py` exercising it.
 
 ## The measures
 
 | measure | how |
 | --- | --- |
-| Unit Charge-Off Rate | `net unit charge off / (new accounts - unwinds count)` |
-| Dollar Charge-Off Rate | `net dollar / average gross receivables` |
-| ROA | `(cf pretax minus cost of funds / average gross receivables) / MOB x 12` |
+| Unit Charge-Off Rate | cumulative `NET_UNIT_CO` / `ACTIVEACCOUNTINDICATOR` |
+| Dollar Charge-Off Rate | cumulative `NET_DOLLAR_CO_BEFORE_RECOV` / average `ENDINGRECEIVABLE` |
+| ROA | (cumulative `CF_PRETAXINCOME` / average receivables) / MOB x 12 |
+| Avg Credit Line | `ACTIVECREDITLINE` / `ACTIVEACCOUNTINDICATOR` |
+| Booked Accounts | `NEWACCOUNTS` |
 
-Only months on book 12, 24 and 36 are kept, as Yr 1, Yr 2 and Yr 3.
+Only MOB 12, 24 and 36 are kept, as Yr 1, Yr 2 and Yr 3. `ACCOUNT` and
+`ANNUALFEEGROUP` are ignored. Names are matched ignoring case, spaces,
+underscores and punctuation.
 
-## The columns
+## Cumulative or monthly
 
-`acquisition segment` carries Credit Karma, Experian and so on - it is what
-matches a row to a workbook tab. `account`, `account number` and
-`annual fee group` are ignored as instructed. Names are matched ignoring case,
-spaces and punctuation, so `Net Unit Charge Off`, `net_unit_chargeoff` and
-`NetUnitChargeOff` all resolve to the same column. Anything unrecognised goes
-in `EXTRA_ALIASES` in the notebook's settings cell.
+The extract may carry the flow columns either way, so `detect_cumulative`
+works it out instead of assuming. Charge-offs can only accumulate, so a
+cumulative charge-off column never falls as MOB rises - that is the test.
+
+**Pre-tax income gets no vote.** A cumulative pre-tax figure falls in any
+loss-making month, so monotonicity proves nothing about it; it follows
+whatever the charge-off columns say, since they come out of the same pipeline.
+Set `CUMULATIVE = True` or `False` to override.
 
 ## Average gross receivables
 
 An average **to date**, so it needs months 1-11 to produce the Yr 1 figure.
-The notebook computes it before selecting the 12 / 24 / 36 rows for exactly
-that reason - on the test data the difference is 147,319 against a month-12
-balance of 140,482, and it lands in both the dollar rate and the ROA. If the
-file already carries the average, set `RECEIVABLES_IS_AVERAGE = True`.
+The running mean is taken before the 12 / 24 / 36 rows are selected.
 
-## Checking a file without sending it anywhere
+## No campaign column
 
-`column_map(raw)` lists every column beside the name the code gave it, with a
-`- MISSING -` row for anything the measures need and cannot find.
-`dimension_values(df)` lists the distinct values of each cohort column, which
-is how to check the acquisition segment and vantage range values against the
-workbook's tab names. Both are cells 1 and 2 of the notebook.
+The extract has no acquisition-segment column, so the whole file is one
+campaign. If one appears, add its spelling to `ALIASES["Campaign"]` (or
+`EXTRA_ALIASES` in the notebook) and it becomes a cohort key, which is what
+the heat map would match a workbook tab on.
+
+## Joining to the heat map
+
+The output is one row per cohort per year, keyed on vantage range, annual fee
+and credit line - the same three things the heat map's rows are split by.

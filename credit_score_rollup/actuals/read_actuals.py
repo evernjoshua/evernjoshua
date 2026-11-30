@@ -80,7 +80,8 @@ DIMENSIONS = ["Campaign", "Vintage", "VintageDate", "Subchannel",
 MEASURES = ["NewAccounts", "Receivable", "UnitCO", "UnwindCount",
             "ActiveAccounts", "DollarCOBefore", "DollarCOAfter",
             "ActiveCreditLine", "ThirtyPlusUnit", "ThirtyPlusBal",
-            "BucketAmount", "GrossRevenue", "Pretax", "_ScoreWeighted"]
+            "BucketAmount", "GrossRevenue", "Pretax", "_ScoreWeighted",
+            "CohortBoards", "CohortUnwinds"]
 
 # APPLICATIONCREDITSCORE is a DIMENSION in the extract, not a measure: the
 # file is one row per score point, so several rows share a vintage, band, fee
@@ -90,6 +91,21 @@ MEASURES = ["NewAccounts", "Receivable", "UnitCO", "UnwindCount",
 # instead of being dropped. Put "AppScore" in GROUP_BY to keep score points
 # as separate rows.
 SCORE_WEIGHT = "ActiveAccounts"
+
+# What the unit charge-off rate divides by. The numerator is a CUMULATIVE
+# count of accounts that have charged off, so the denominator has to be the
+# population those came out of, or the rate can pass 100%.
+#
+#   "boards"   booked accounts less unwinds - fixed for the life of the
+#              cohort. Cannot exceed 100%, and it is how a vintage unit
+#              charge-off rate is normally quoted, so it matches the forecast
+#              the heat map compares against.
+#   "exposed"  active accounts PLUS the accounts already charged off - the
+#              same population seen from the other end. Cannot exceed 100%.
+#   "active"   active accounts at that MOB. This is a cumulative flow over a
+#              SHRINKING stock: once more accounts have charged off than are
+#              still active, it passes 100%. Kept because it was asked for.
+UNIT_CO_DENOMINATOR = "boards"
 
 # Which dollar charge-off column stands behind the $ C/O rate. The spec says
 # "cumulative net charge off BEFORE recoveries"; "DollarCOAfter" is the other.
@@ -303,6 +319,18 @@ def add_cumulative(df, *, cumulative=None, report=None):
         s = pd.to_numeric(out[col], errors="coerce").fillna(0.0)
         out[CUM[col]] = s if already else s.groupby(g).cumsum()
 
+    # Boards land on the booking month only, so they are carried forward to
+    # every MOB of the series; unwinds accumulate the same way as a flow.
+    mob = pd.to_numeric(out["MOB"], errors="coerce")
+    if "NewAccounts" in out.columns:
+        boards = pd.to_numeric(out["NewAccounts"], errors="coerce").fillna(0.0)
+        first = mob.groupby(g).transform("min")
+        out["CohortBoards"] = (boards.where(mob == first, 0.0)
+                               .groupby(g).transform("sum"))
+    if "UnwindCount" in out.columns:
+        unwind = pd.to_numeric(out["UnwindCount"], errors="coerce").fillna(0.0)
+        out["CohortUnwinds"] = unwind.groupby(g).cumsum()
+
     # average end-of-period gross receivables, to date
     rec = pd.to_numeric(out["Receivable"], errors="coerce").fillna(0.0)
     out[AVG_REC] = (rec.groupby(g).expanding().mean()
@@ -345,18 +373,33 @@ def aggregate(df, *, by=None, report=None):
     return out
 
 
-def add_rates(df, *, dollar_co=None, report=None):
+def add_rates(df, *, dollar_co=None, unit_denominator=None, report=None):
     """The measures the heat map reads."""
     notes = report if report is not None else []
     out = df.copy()
     dollar_co = dollar_co or DOLLAR_CO
 
-    boards = _num(out, "NewAccounts")
     active = _num(out, "ActiveAccounts")
-    out[BOARDS] = boards
-    out[UNIT_DEN] = active
-    out[UNIT_RATE] = _div(_num(out, CUM["UnitCO"]), active)
-    notes.append(f"{UNIT_RATE} = cumulative UnitCO / ActiveAccounts")
+    cum_unit = _num(out, CUM["UnitCO"])
+    out[BOARDS] = (_num(out, "CohortBoards") if "CohortBoards" in out.columns
+                   else _num(out, "NewAccounts"))
+
+    mode = unit_denominator or UNIT_CO_DENOMINATOR
+    if mode == "boards":
+        out[UNIT_DEN] = out[BOARDS] - (_num(out, "CohortUnwinds")
+                                       if "CohortUnwinds" in out.columns else 0)
+        how = "booked accounts less unwinds"
+    elif mode == "exposed":
+        out[UNIT_DEN] = active + cum_unit
+        how = "active accounts plus those already charged off"
+    elif mode == "active":
+        out[UNIT_DEN] = active
+        how = "active accounts at that MOB - CAN EXCEED 100%"
+    else:
+        raise SchemaGap(f"UNIT_CO_DENOMINATOR={mode!r} - use boards, "
+                        f"exposed or active")
+    out[UNIT_RATE] = _div(cum_unit, out[UNIT_DEN])
+    notes.append(f"{UNIT_RATE} = cumulative UnitCO / {how}")
 
     out[DOLLAR_RATE] = _div(_num(out, CUM[dollar_co]), _num(out, AVG_REC))
     notes.append(f"{DOLLAR_RATE} = cumulative {dollar_co} / {AVG_REC}")
@@ -369,6 +412,13 @@ def add_rates(df, *, dollar_co=None, report=None):
     if "ActiveCreditLine" in out.columns:
         out[AVG_LINE] = _div(_num(out, "ActiveCreditLine"), active)
         notes.append(f"{AVG_LINE} = ActiveCreditLine / ActiveAccounts")
+    over = out[out[UNIT_RATE] > 1]
+    if len(over):
+        notes.append(f"WARNING - {len(over)} rows have a unit charge-off rate "
+                     f"over 100% (worst {over[UNIT_RATE].max():.1%}). The "
+                     f"numerator is cumulative and the denominator is not, so "
+                     f"they measure different populations. Use "
+                     f"UNIT_CO_DENOMINATOR = \"boards\" or \"exposed\".")
     if "_ScoreWeighted" in out.columns:
         out[AVG_SCORE] = _div(_num(out, "_ScoreWeighted"),
                               _num(out, SCORE_WEIGHT))
@@ -393,7 +443,7 @@ OUTPUT_ORDER = [BOARDS, UNIT_DEN, AVG_REC, UNIT_RATE, DOLLAR_RATE, ROA,
 
 
 def build(path, *, sheet=None, by=None, cumulative=None, dollar_co=None,
-          report=None):
+          unit_denominator=None, report=None):
     """Read the extract and return one row per cohort per year."""
     notes = report if report is not None else []
     df = read_any(path, sheet)
@@ -403,7 +453,8 @@ def build(path, *, sheet=None, by=None, cumulative=None, dollar_co=None,
     df = add_cumulative(df, cumulative=cumulative, report=notes)
     df = keep_year_mobs(df, report=notes)
     df = aggregate(df, by=by, report=notes)
-    df = add_rates(df, dollar_co=dollar_co, report=notes)
+    df = add_rates(df, dollar_co=dollar_co, unit_denominator=unit_denominator,
+                   report=notes)
     cols = ([c for c in DIMENSIONS if c in df.columns] + ["MOB", YEAR]
             + [c for c in OUTPUT_ORDER if c in df.columns]
             + [c for c in CUM.values() if c in df.columns]

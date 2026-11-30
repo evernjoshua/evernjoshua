@@ -20,7 +20,7 @@ SCORES = {"<=600": [563, 572, 581], "601-639": [605, 620],
           "640+": [655, 670, 690]}
 
 
-def fixture(seed=4, mobs=40, cumulative=True):
+def fixture(seed=4, mobs=40, cumulative=True, hazard=0.004):
     """One row per cohort per SCORE POINT per month on books.
 
     The real extract splits each cohort by APPLICATIONCREDITSCORE, so several
@@ -33,7 +33,7 @@ def fixture(seed=4, mobs=40, cumulative=True):
         boards = int(rng.integers(700, 1200))
         active, cum_unit, cum_dollar, cum_pretax = boards, 0, 0.0, 0.0
         for mob in range(1, mobs + 1):
-            co = int(rng.binomial(max(active, 1), 0.004))
+            co = int(rng.binomial(max(active, 1), hazard))
             active -= co
             cum_unit += co
             dollar = co * 950.0 * float(rng.uniform(0.8, 1.2))
@@ -104,7 +104,11 @@ def main():
 
     # the rates are what they claim to be
     r = df.iloc[0]
-    assert np.isclose(r[ra.UNIT_RATE], r["Cumul. UnitCO"] / r["ActiveAccounts"])
+    # the default denominator is booked accounts less unwinds
+    assert ra.UNIT_CO_DENOMINATOR == "boards"
+    assert np.isclose(r[ra.UNIT_DEN],
+                      r["CohortBoards"] - r["CohortUnwinds"])
+    assert np.isclose(r[ra.UNIT_RATE], r["Cumul. UnitCO"] / r[ra.UNIT_DEN])
     assert np.isclose(r[ra.DOLLAR_RATE],
                       r["Cumul. DollarCOBefore"] / r[ra.AVG_REC])
     assert np.isclose(r[ra.ROA],
@@ -122,6 +126,7 @@ def main():
     assert any("collapsed by the grouping" in n and "AppScore" in n
                for n in log), [n for n in log if "collapse" in n]
     assert (df[ra.UNIT_RATE] > 0).all() and (df[ra.UNIT_RATE] < 1).all()
+    assert (df[ra.BOARDS] > 0).all(), "boards must survive to MOB 12/24/36"
 
     print("\nactuals by cohort and year")
     for _i, r in df.iterrows():
@@ -146,6 +151,35 @@ def main():
     for n in log2:
         if "cumulative" in n or "monthly" in n:
             print("  -", n)
+
+    # ---- a rate over 100% ---------------------------------------------
+    # With enough charge-offs, cumulative units pass the count of accounts
+    # still active - the numerator is a running total and "active" is not.
+    heavy = ra.weight_score(ra.resolve_columns(fixture(hazard=0.025),
+                                               report=[]), report=[])
+    heavy = ra.aggregate(ra.keep_year_mobs(ra.add_cumulative(heavy, report=[]),
+                                           report=[]), report=[])
+
+    log3 = []
+    over = ra.add_rates(heavy, unit_denominator="active", report=log3)
+    worst = over[ra.UNIT_RATE].max()
+    assert worst > 1.0, f"expected a rate over 100%, worst was {worst:.1%}"
+    assert any("over 100%" in n for n in log3), log3
+    print(f"\nover active accounts:       worst {worst:>8.1%}  <- the bug")
+
+    for mode in ("boards", "exposed"):
+        fixed = ra.add_rates(heavy, unit_denominator=mode, report=(l4 := []))
+        w = fixed[ra.UNIT_RATE].max()
+        assert w <= 1.0, f"{mode} gave {w:.1%}"
+        assert not any("over 100%" in n for n in l4), l4
+        assert (fixed[ra.UNIT_RATE] > 0).all()
+        print(f"over {mode:<20} worst {w:>8.1%}")
+
+    # boards is fixed across MOB; exposed and active move with the book
+    b = ra.add_rates(heavy, unit_denominator="boards", report=[])
+    one = b[(b.VantageRange == "<=600")].sort_values("MOB")
+    assert one[ra.UNIT_DEN].nunique() == 1, "boards should not move with MOB"
+    assert one[ra.UNIT_RATE].is_monotonic_increasing
 
     print("\nall assertions passed")
 

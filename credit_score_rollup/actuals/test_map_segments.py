@@ -99,6 +99,55 @@ def main():
           "..." if len(missing) > 6 else "")
     print("  unused tabs:", ", ".join(unused))
 
+    # ---- the three levels ------------------------------------------------
+    # every level-2 and level-3 tab the workbook would really have
+    tabs2 = list(SEGMENTS)
+    for name, members in fam.items():
+        for band in {m["band"] for m in members if m["band"]}:
+            if any(m["line"] for m in members if m["band"] == band):
+                tabs2.append(ms.level_names(members[0]["brand"],
+                                            members[0]["fee"], None,
+                                            band)["band"])
+        if len(members) > 1 or any(m["line"] for m in members):
+            tabs2.append(ms.level_names(members[0]["brand"],
+                                        members[0]["fee"], None, None)["all"])
+
+    rows = ms.heatmap_rows(parsed, tabs=tabs2)
+    by_level = {lv: [r for r in rows if r["level"] == lv] for lv in ms.LEVELS}
+    print(f"\n{len(rows)} heat-map rows = "
+          + " + ".join(f"{len(v)} {k}" for k, v in by_level.items()))
+
+    # every level-1 P&L survives, and nothing is written twice
+    assert len(by_level["line"]) == len(SEGMENTS)
+    names = [r["name"] for r in rows]
+    assert len(names) == len(set(names)), \
+        sorted(n for n in names if names.count(n) > 1)
+
+    # a band roll-up only where credit lines sit under it
+    ck = [r for r in rows if r["family"] == "Credit Karma $75"]
+    assert [r["name"] for r in ck if r["level"] == "band"] == [
+        "Credit Karma $75 <=600", "Credit Karma $75 601-6",
+        "Credit Karma $75 640+"], ck
+    ml = [r for r in rows if r["family"] == "MoneyLion $75"]
+    assert not [r for r in ml if r["level"] == "band"], ml
+
+    # each roll-up sits directly under the rows it sums
+    order = [r["level"] for r in ck]
+    assert order[-1] == "all"
+    for i, lv in enumerate(order[:-1]):
+        if lv == "band":
+            assert order[i - 1] == "line", order
+
+    # a one-off with no _ALL tab gets no roll-up row
+    tf = [r for r in ms.heatmap_rows(parsed, tabs=SEGMENTS)
+          if r["family"] == "TF 7599 DSP Rule"]
+    assert [r["level"] for r in tf] == ["line"], tf
+
+    print("\nCredit Karma $75, as the heat map will show it:")
+    for r in ck:
+        pad = {"line": "    ", "band": "  ", "all": ""}[r["level"]]
+        print(f"  {r['level']:<5} {pad}{r['name']}")
+
     print("\nall assertions passed")
 
 

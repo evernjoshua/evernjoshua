@@ -281,3 +281,118 @@ def build_keys(df, tabs, *, columns=None, aliases=None):
         rows=len(out), matched=int(hit.sum()), unmatched=int((~hit).sum()),
         missing=sorted({k for k in out.loc[~hit, "Segment"] if k}),
         unused=[t for t in tabs if t not in used_tabs])
+
+
+# -------------------------------------------------------- the three levels --
+# A P&L exists at three levels at once, each a roll-up of the one above it:
+#
+#   1  line   segment, fee, credit line, band   "Credit Karma $75_$300 640+"
+#   2  band   segment, fee, band                "Credit Karma $75 640+"
+#   3  all    segment, fee, ALL                 "Credit Karma $75_ALL"
+#
+# They are not alternative spellings of one row - all three are rows, and
+# level 2 sums the credit lines inside a band while level 3 sums the bands.
+LEVELS = ("line", "band", "all")
+ALL_SUFFIX = "_ALL"
+
+
+def level_names(brand, fee, line, band):
+    """The name this P&L has at each level it exists at."""
+    brand = _clean(brand) if brand else ""
+    fee = _money(fee)
+    line_s = _money(line)
+    band = _clean(band) if band else ""
+    if band.lower() in ("nan", "none", "all"):
+        band = ""
+
+    out = {}
+    stem = f"{brand} {fee}" if fee else brand
+    if brand and line_s and band:
+        out["line"] = f"{stem} {line_s} {band}" if not fee \
+            else f"{brand} {fee}_{line_s} {band}"
+    elif brand and line_s:
+        out["line"] = f"{brand} {fee}_{line_s}" if fee else f"{brand} {line_s}"
+    if brand and band:
+        out["band"] = f"{stem} {band}"
+    if stem:
+        out["all"] = f"{stem}{ALL_SUFFIX}"
+    return out
+
+
+def heatmap_rows(parsed, *, order="band", tabs=None):
+    """Every row the heat map shows, in order, for each family.
+
+    order="band"  each band's credit lines, then that band's roll-up, then
+                  the family _ALL at the end - so every roll-up sits directly
+                  under the rows it sums.
+    order="line"  the credit lines grouped as the macro lists them, then all
+                  the band roll-ups, then the family _ALL.
+
+    Pass `tabs` and a roll-up row is kept only when the workbook really has
+    that tab. A one-off P&L like "TF 7599 DSP Rule" has no _ALL and should
+    not get a row for one, but "AMEX DCO $0" is a single P&L that does - so
+    the workbook decides rather than a rule about how many members a family
+    has. Every level-1 row is kept either way; the match report lists the
+    ones with no tab.
+    """
+    index = {squash(t) for t in (tabs or ())}
+
+    def exists(name):
+        return tabs is None or squash(name) in index
+
+    rows = []
+    for family, members in families(parsed).items():
+        bands = [b for b in BANDS if b in {m["band"] for m in members}]
+        bands += [b for b in {m["band"] for m in members}
+                  if b and b not in bands]
+        no_band = [m for m in members if not m["band"]]
+
+        def line_row(m, level="line"):
+            names = level_names(m["brand"], m["fee"], m["line"], m["band"])
+            return dict(family=family, level=level, segment=m["segment"],
+                        name=names.get(level, m["segment"]), brand=m["brand"],
+                        fee=m["fee"], line=m["line"], band=m["band"])
+
+        def band_row(band):
+            # Only a real roll-up when credit lines sit under it. Without
+            # them the level-1 name IS the level-2 name - "MoneyLion $75
+            # 601-6" is one tab, not two - so no extra row is written.
+            inside = [m for m in members if m["band"] == band]
+            if not any(m["line"] for m in inside):
+                return None
+            first = inside[0]
+            return dict(family=family, level="band", segment=None,
+                        name=level_names(first["brand"], first["fee"], None,
+                                         band).get("band"),
+                        brand=first["brand"], fee=first["fee"], line=None,
+                        band=band)
+
+        if order == "band":
+            for band in bands:
+                inside = [m for m in members if m["band"] == band]
+                for m in sorted(inside, key=lambda r: (r["line"] or 0)):
+                    rows.append(line_row(m))
+                roll = band_row(band)
+                if roll and exists(roll["name"]):
+                    rows.append(roll)
+        else:
+            for m in sorted(members, key=lambda r: (r["line"] or 0,
+                                                    BANDS.index(r["band"])
+                                                    if r["band"] in BANDS
+                                                    else 99)):
+                rows.append(line_row(m))
+            for band in bands:
+                roll = band_row(band)
+                if roll and exists(roll["name"]):
+                    rows.append(roll)
+        for m in sorted(no_band, key=lambda r: (r["line"] or 0)):
+            rows.append(line_row(m))
+
+        first = members[0]
+        all_name = level_names(first["brand"], first["fee"], None,
+                               None).get("all")
+        if all_name and exists(all_name):
+            rows.append(dict(
+                family=family, level="all", segment=None, name=all_name,
+                brand=first["brand"], fee=first["fee"], line=None, band=None))
+    return rows

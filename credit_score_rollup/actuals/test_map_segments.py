@@ -1,0 +1,106 @@
+"""Parse every segment name from the actuals macro's Digital sheet."""
+import map_segments as ms
+
+# Read off LastMonth_Charge_Off_Macro, sheet "Digital", column B.
+SEGMENTS = """
+Sunoco $75_$500 <=600|Sunoco $75_$400 <=600|Sunoco $75_$300 <=600
+Sunoco $75_$300 601-639|Sunoco $75_$300 640+
+MoneyLion $75 601-6|MoneyLion $75 <=600|MoneyLion DCO $75 <=600
+Creditcards.com $75 640+|Creditcards.com $75 601-6|Creditcards.com $75 <=600
+Organic $75_$300 640+|Organic $75_$300 601-6|Organic $75_$300 <=600
+Organic $75_$400 640+|Organic $75_$400 601-6|Organic $75_$400 <=600
+Google $75_$300 640+|Google $75_$300 601-6|Google $75_$300 <=600
+Google $75_$400 640+|Google $75_$400 601-6|Google $75_$400 <=600
+CSOX $75_$300 640+|CSOX $75_$300 601-6|CSOX $75_$300 <=600
+CSOX $75_$400 640+|CSOX $75_$400 601-6|CSOX $75_$400 <=600
+BrightMoney $75_$300 <=600
+AMEX DCO $75_$300 640+|AMEX DCO $75_$300 601-6|AMEX DCO $75_$300 <=600
+AMEX DCO $75_$400 640+|AMEX DCO $75_$400 601-6|AMEX DCO $75_$400 <=600
+Experian $75_$300 640+|Experian $75_$300 601-6|Experian $75_$300 <=600
+Experian $75_$400 640+|Experian $75_$400 601-6|Experian $75_$500 <=600
+Credit Karma $75_$300 640+|Credit Karma $75_$300 601-6|Credit Karma $75_$300 <=600
+CK Frontier $75_$300 <=600
+Credit Karma $75_$400 640+|Credit Karma $75_$400 601-6|Credit Karma $75_$400 <=600
+Credit Karma $75_$500 640+|Credit Karma $75_$500 601-6|Credit Karma $75_$500 <=600
+TF 7599 DSP Rule
+Experian DSP $75 Rule 640+|Experian DSP $75 Rule 601-639|Experian DSP $75 Rule <=600
+AMEX DCO $0 640+|Organic $0 640+
+Sunoco $0_$5000|Sunoco $0_$2000|Sunoco $0_$1000
+Experian $0_$2000 640+|Experian $0_$1000 640+
+Credit Karma $0_$2000 640+|Credit Karma $0_$1000 640+
+Organic Omni $10000 640+|Organic Omni $8000 640+|Organic Omni $5000 640+
+Credit Karma $39_$300 640+|Credit Karma $39_$300 601-6|Credit Karma $39_$300 <=600
+Credit Karma $39_$500 640+|Credit Karma $39_$500 601-6|Credit Karma $39_$500 <=600
+Credit Karma $39_$600 640+|Credit Karma $39_$600 601-6|Credit Karma $39_$600 <=600
+Credit Karma $39_$1000 640+|Credit Karma $39_$1000 601-6|Credit Karma $39_$1000 <=600
+Credit Karma $39_$2000 640+|Credit Karma $39_$2000 601-6|Credit Karma $39_$2000 <=600
+Experian $39_$500 640+|Experian $39_$500 601-6|Experian $39_$500 <=600
+Experian $39_$600 640+|Experian $39_$600 601-6|Experian $39_$600 <=600
+Experian $39_$1000 640+|Experian $39_$1000 601-6|Experian $39_$1000 <=600
+Experian $39_$2000 640+|Experian $39_$2000 601-6
+""".replace("\n", "|").strip("|")
+SEGMENTS = [s.strip() for s in SEGMENTS.split("|") if s.strip()]
+
+
+def main():
+    parsed = ms.parse_all(SEGMENTS)
+    print(f"{len(SEGMENTS)} segments\n")
+
+    # the only names without a fee are the ones that genuinely have none
+    no_fee = [p["segment"] for p in parsed if p["fee"] is None]
+    assert set(no_fee) == {
+        "TF 7599 DSP Rule",
+        "Experian DSP $75 Rule 640+", "Experian DSP $75 Rule 601-639",
+        "Experian DSP $75 Rule <=600",
+        "Organic Omni $10000 640+", "Organic Omni $8000 640+",
+        "Organic Omni $5000 640+"}, no_fee
+
+    # Organic Omni's figure is a credit line, not a fee
+    omni = [p for p in parsed if p["brand"] == "Organic Omni"]
+    assert [p["line"] for p in omni] == [10000, 8000, 5000], omni
+    assert all(p["fee"] is None for p in omni)
+
+    # a band is found wherever one is written
+    banded = [p for p in parsed if p["band"]]
+    assert len(banded) == len(SEGMENTS) - 4, len(banded)   # the 3 Sunoco $0 + TF
+    assert {p["band"] for p in parsed if p["band"]} <= set(ms.BANDS)
+
+    fam = ms.families(parsed)
+    print(f"{len(fam)} families:")
+    for name, rows in fam.items():
+        lines = sorted({r["line"] for r in rows if r["line"]})
+        bands = [b for b in ms.BANDS if b in {r["band"] for r in rows}]
+        print(f"  {name:<24} {len(rows):>2} P&Ls"
+              f"   lines {lines if lines else '-'}"
+              f"   bands {bands if bands else '-'}")
+
+    # brands that differ only by a suffix stay apart
+    assert "Credit Karma $75" in fam and "CK Frontier $75" in fam
+    assert "MoneyLion $75" in fam and "MoneyLion DCO $75" in fam
+    assert "AMEX DCO $75" in fam and "AMEX DCO $0" in fam
+    # the two Credit Karma fees are separate families
+    assert "Credit Karma $39" in fam and "Credit Karma $75" in fam
+    assert len(fam["Credit Karma $39"]) == 15, len(fam["Credit Karma $39"])
+
+    # ---- matching to workbook tabs --------------------------------------
+    tabs = ([s for s in SEGMENTS if "Google" not in s]        # Google absent
+            + ["Credit Karma $75_ALL", "Experian $39_ALL"]
+            + ["CREDIT  karma $39_$300  640+"])               # messy spelling
+    matched, missing, unused = ms.match_tabs(SEGMENTS, tabs)
+    print(f"\nmatched {len(matched)} of {len(SEGMENTS)}; "
+          f"{len(missing)} with no tab; {len(unused)} tabs unused")
+    assert all("Google" in s for s in missing), missing
+    # case, spaces and underscores do not stop a match
+    assert matched["Credit Karma $39_$300 640+"] in (
+        "Credit Karma $39_$300 640+", "CREDIT  karma $39_$300  640+")
+    # the _ALL tabs are left over, which is what the roll-up rows will use
+    assert any("_ALL" in t for t in unused), unused
+    print("  no tab for:", ", ".join(missing[:6]),
+          "..." if len(missing) > 6 else "")
+    print("  unused tabs:", ", ".join(unused))
+
+    print("\nall assertions passed")
+
+
+if __name__ == "__main__":
+    main()

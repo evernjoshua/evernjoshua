@@ -73,14 +73,13 @@ Set `CUMULATIVE = True` or `False` to override.
 An average **to date**, so it needs months 1-11 to produce the Yr 1 figure.
 The running mean is taken before the 12 / 24 / 36 rows are selected.
 
-## No campaign column
-
-The extract has no acquisition-segment column, so the whole file is one
-campaign. If one appears, add its spelling to `ALIASES["Campaign"]` (or
-`EXTRA_ALIASES` in the notebook) and it becomes a cohort key, which is what
-the heat map would match a workbook tab on.
-
 ## Joining to the heat map
 
-The output is one row per cohort per year, keyed on vantage range, annual fee
-and credit line - the same three things the heat map's rows are split by.
+`ACQUISITIONSEGMENT` resolves to `Campaign` and leads the cohort keys, so the
+output is one row per
+
+    campaign x vintage x vintage date x vantage range x annual fee x credit line x year
+
+The campaign is what matches a row to a workbook tab, so the build prints the
+distinct acquisition segments it found and says to check them against the tab
+names. A segment spelled differently in the two places will not join.

@@ -2,6 +2,7 @@
 
 The extract carries these columns:
 
+  ACQUISITIONSEGMENT            Sunoco, Experian, ... - joins to a tab
   VINTAGE, VINTAGEDATE          the cohort
   VANTAGERANGE                  <=600 / 601-639 / 640+
   FEE, ORIGINALCREDITLINE
@@ -441,6 +442,13 @@ HEATMAP_METRICS = {
 def coverage(df, *, report=None):
     """Which heat-map metrics this file can supply, and which it cannot."""
     notes = report if report is not None else []
+    if "Campaign" in df.columns:
+        names = sorted(map(str, df["Campaign"].dropna().unique()))
+        notes.append(f"campaign join key: {len(names)} acquisition segment(s) "
+                     f"- " + ", ".join(names[:12])
+                     + (" ..." if len(names) > 12 else ""))
+        notes.append("these have to match the workbook's tab names for the "
+                     "heat map to join - check them against cell 2")
     have, lack = [], []
     for metric, (needs, _col) in HEATMAP_METRICS.items():
         (have if needs in df.columns else lack).append((metric, needs))

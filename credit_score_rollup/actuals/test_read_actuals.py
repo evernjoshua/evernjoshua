@@ -3,15 +3,16 @@ import numpy as np, pandas as pd, read_actuals as ra
 
 # The header row as the workbook spells it.
 # The trimmed extract, exactly as the workbook now has it.
-HEADERS = ["VINTAGE", "VINTAGEDATE", "VANTAGERANGE", "FEE",
+HEADERS = ["ACQUISITIONSEGMENT", "VINTAGE", "VINTAGEDATE", "VANTAGERANGE",
+           "FEE",
            "ORIGINALCREDITLINE", "MONTHSONBOOKS", "NEWACCOUNTS",
            "ENDINGRECEIVABLE", "NET_UNIT_CO", "UNWINDCOUNT",
            "ACTIVEACCOUNTINDICATOR", "NET_DOLLAR_CO_BEFORE_RECOV",
            "NET_DOLLAR_CO_AFTER_RECOV", "GROSSREVENUE", "CF_PRETAXINCOME"]
 
-COHORTS = [("2022-03", "3/31/2022", "<=600",   "$75", 300),
-           ("2022-05", "5/31/2022", "601-639", "$75", 300),
-           ("2022-05", "5/31/2022", "640+",    "$99", 500)]
+COHORTS = [("Sunoco",   "2022-03", "3/31/2022", "<=600",   "$75", 300),
+           ("Sunoco",   "2022-05", "5/31/2022", "601-639", "$75", 300),
+           ("Experian", "2022-05", "5/31/2022", "640+",    "$99", 500)]
 
 
 # The score column is gone but its rows remain, so a cohort-month still has
@@ -23,7 +24,7 @@ def fixture(seed=4, mobs=40, cumulative=True, hazard=0.004):
     """Several rows per cohort per month on books, as the extract comes."""
     rng = np.random.default_rng(seed)
     rows = []
-    for vintage, vdate, band, fee, line in COHORTS:
+    for campaign, vintage, vdate, band, fee, line in COHORTS:
       for _slice in range(SLICES[band]):
         boards = int(rng.integers(700, 1200))
         active, cum_unit, cum_dollar, cum_pretax = boards, 0, 0.0, 0.0
@@ -37,7 +38,7 @@ def fixture(seed=4, mobs=40, cumulative=True, hazard=0.004):
             cum_pretax += pretax
             rows.append({
                 "VINTAGE": vintage, "VINTAGEDATE": vdate,
-                "VANTAGERANGE": band,
+                "ACQUISITIONSEGMENT": campaign, "VANTAGERANGE": band,
                 "FEE": fee, "ORIGINALCREDITLINE": line,
                 "MONTHSONBOOKS": mob,
                 "NEWACCOUNTS": boards if mob == 1 else 0,
@@ -66,8 +67,10 @@ def main():
     gone = set(cmap[cmap["column in your file"] == "- MISSING -"]["used as"])
     # AppScore is not here: it is in IGNORE, not ALIASES, so it never shows
     # up as a column the code wanted and could not find
-    assert gone == {"Campaign", "Subchannel", "ActiveCreditLine",
-                    "ThirtyPlusUnit", "ThirtyPlusBal", "BucketAmount"}, gone
+    assert gone == {"Subchannel", "ActiveCreditLine", "ThirtyPlusUnit",
+                    "ThirtyPlusBal", "BucketAmount"}, gone
+    assert cmap.loc[cmap["column in your file"] == "ACQUISITIONSEGMENT",
+                    "used as"].iloc[0] == "Campaign"
     assert not (cmap["used as"] == "- not used").any(), \
         cmap[cmap["used as"] == "- not used"]
 
@@ -75,10 +78,12 @@ def main():
     df = ra.resolve_columns(raw, report=log)
     assert not [c for c in df.columns if "score" in str(c).lower()]
     # the cohort grain is exactly the heat map's join key
-    assert ra.cohort_keys(df) == ["Vintage", "VintageDate", "VantageRange",
-                                  "AnnualFee", "CreditLine"], ra.cohort_keys(df)
-
+    assert ra.cohort_keys(df) == ["Campaign", "Vintage", "VintageDate",
+                                  "VantageRange", "AnnualFee",
+                                  "CreditLine"], ra.cohort_keys(df)
     cov = ra.coverage(df, report=log)
+    assert not any("no campaign column" in n for n in log), log
+    assert any("campaign join key" in n for n in log), log
     assert cov["lack"] == ["Avg. Credit Line"], cov
     assert set(cov["have"]) == {"Booked Accts", "Yr n Unit C/O",
                                 "Yr n $ C/O", "Yr n ROA"}, cov
@@ -87,7 +92,8 @@ def main():
 
     # one row per score point: several rows per cohort-month
     per_cohort = (len(raw) /
-                  raw.groupby(["VINTAGE", "VANTAGERANGE", "FEE",
+                  raw.groupby(["ACQUISITIONSEGMENT", "VINTAGE",
+                               "VANTAGERANGE", "FEE",
                                "ORIGINALCREDITLINE", "MONTHSONBOOKS"]).ngroups)
     assert per_cohort > 1, per_cohort
     print(f"\nextract grain: {per_cohort:.1f} rows per cohort-month")
@@ -128,7 +134,8 @@ def main():
 
     print("\nactuals by cohort and year")
     for _i, r in df.iterrows():
-        print(f"  {r['VantageRange']:<8} {r['AnnualFee']:<5} line {r['CreditLine']:<4}"
+        print(f"  {r['Campaign']:<9} {r['VantageRange']:<8}"
+              f" {r['AnnualFee']:<5} line {r['CreditLine']:<4}"
               f" {r[ra.YEAR]}  unit C/O {r[ra.UNIT_RATE]:>7.2%}"
               f"  $ C/O {r[ra.DOLLAR_RATE]:>7.2%}"
               f"  ROA {r[ra.ROA]:>8.2%}"
@@ -174,7 +181,7 @@ def main():
 
     # boards is fixed across MOB; exposed and active move with the book
     b = ra.add_rates(heavy, unit_denominator="boards", report=[])
-    one = b[(b.VantageRange == "<=600")].sort_values("MOB")
+    one = b[b.VantageRange == "<=600"].sort_values("MOB")
     assert one[ra.UNIT_DEN].nunique() == 1, "boards should not move with MOB"
     assert one[ra.UNIT_RATE].is_monotonic_increasing
 

@@ -172,3 +172,112 @@ def metric_columns(headers):
         got = parse_metric_header(h)
         (read if got["parsed"] else skipped).append(got if got["parsed"] else h)
     return read, skipped
+
+
+# ----------------------------------------------- building the P&L key -----
+# The actuals CSV does not carry a P&L name - it carries the PARTS. The name
+# a tab is spelled with is those parts concatenated:
+#
+#   ACQUISITIONSEGMENT  FEE   ORIGINALCREDITLINE  VANTAGERANGE
+#   Credit Karma        $39   500                 640+
+#       ->  "Credit Karma $39_$500 640+"
+#
+# Not every P&L carries every part - "MoneyLion $75 601-6" has no credit line,
+# "Sunoco $0_$5000" has no band - so candidates are tried most specific
+# first and the first one that is a real tab wins.
+KEY_COLUMNS = dict(brand="ACQUISITIONSEGMENT", fee="FEE",
+                   line="ORIGINALCREDITLINE", band="VANTAGERANGE")
+
+
+def _money(value):
+    """75 -> "$75";  "$75" -> "$75";  "" or None -> None."""
+    if value is None:
+        return None
+    text = _clean(value)
+    if not text or text.lower() in ("nan", "none", "all"):
+        return None
+    text = text.replace("$", "").replace(",", "")
+    if not text:
+        return None
+    try:
+        text = str(int(float(text)))
+    except ValueError:
+        pass
+    return "$" + text
+
+
+def candidate_keys(brand, fee, line, band):
+    """Every spelling the parts could make, most specific first."""
+    brand = _clean(brand) if brand else ""
+    fee = _money(fee)
+    line = _money(line)
+    band = _clean(band) if band else ""
+    if band.lower() in ("nan", "none", "all"):
+        band = ""
+
+    out = []
+    if brand and fee and line and band:
+        out.append(f"{brand} {fee}_{line} {band}")
+    if brand and fee and band:
+        out.append(f"{brand} {fee} {band}")
+    if brand and fee and line:
+        out.append(f"{brand} {fee}_{line}")
+    if brand and line and band:          # Organic Omni $10000 640+
+        out.append(f"{brand} {line} {band}")
+    if brand and fee:
+        out.append(f"{brand} {fee}")
+    if brand and band:
+        out.append(f"{brand} {band}")
+    if brand:
+        out.append(brand)
+    seen, uniq = set(), []
+    for name in out:
+        if name not in seen:
+            seen.add(name)
+            uniq.append(name)
+    return uniq
+
+
+def key_for(row, index, *, columns=None):
+    """The tab this actuals row belongs to, or None.
+
+    `index` maps a squashed tab name to the tab. Returns
+    (tab, key_used, candidates_tried).
+    """
+    cols = columns or KEY_COLUMNS
+    cands = candidate_keys(*(row.get(cols[p]) for p in
+                             ("brand", "fee", "line", "band")))
+    for name in cands:
+        hit = index.get(squash(name))
+        if hit is not None:
+            return hit, name, cands
+    return None, (cands[0] if cands else None), cands
+
+
+def build_keys(df, tabs, *, columns=None, aliases=None):
+    """Add a Segment column to the actuals, built from its own parts.
+
+    Returns (frame with Segment and MatchedTab, report dict).
+    """
+    aliases = aliases or {}
+    index = {}
+    for tab in tabs:
+        index.setdefault(squash(tab), tab)
+    for seg, tab in aliases.items():
+        index.setdefault(squash(seg), tab)
+
+    out = df.copy()
+    keys, matched = [], []
+    for _i, row in out.iterrows():
+        tab, used, _cands = key_for(row, index, columns=columns)
+        keys.append(used)
+        matched.append(tab)
+    out["Segment"] = keys
+    out["MatchedTab"] = matched
+
+    hit = out["MatchedTab"].notna()
+    used_tabs = set(out.loc[hit, "MatchedTab"])
+    return out, dict(
+        rows=len(out), matched=int(hit.sum()), unmatched=int((~hit).sum()),
+        missing=sorted({k for k in out.loc[~hit, "Segment"] if k}),
+        unused=[t for t in tabs if t not in used_tabs])

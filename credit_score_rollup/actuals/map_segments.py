@@ -396,3 +396,100 @@ def heatmap_rows(parsed, *, order="band", tabs=None):
                 family=family, level="all", segment=None, name=all_name,
                 brand=first["brand"], fee=first["fee"], line=None, band=None))
     return rows
+
+
+# ------------------------------------------------------------- exclusions --
+# P&Ls the heat map leaves out. Every drop is reported with its reason, so a
+# rule that catches more than it should is visible rather than silent.
+
+# Dropped if the name contains any of these (case, spaces and underscores
+# ignored, so "MoneyLion_DCO" and "MoneyLion DCO" both go).
+EXCLUDE_CONTAINS = [
+    "tf 7599",        # the TF 7599 rules
+    "dsp",            # every DSP rule
+    "secured",        # secured card
+    "moneylion dco",
+    "brightmoney",
+]
+
+# A tab named only after a vantage band - the campaign totals.
+EXCLUDE_BARE_BAND = True
+
+# A roll-up with no number in its name: Visa_ALL, Amex_ALL, Association_ALL,
+# Digital_ALL, Omni_ALL. A real family roll-up carries its fee, as in
+# "Credit Karma $75_ALL", so the number is what tells them apart.
+EXCLUDE_ALL_WITHOUT_NUMBER = True
+
+# Names for the same brand. The key is replaced by the value before anything
+# is compared, so the two files can spell it either way.
+BRAND_SYNONYMS = {"credit sesame": "CSOX"}
+
+# Names kept whatever the rules say. The no-number rule is written as asked,
+# and it also catches roll-ups like CREDITCARDS.COM_ALL and
+# Credit Karma WANDER_ALL, which are the only roll-up a real family has. Put
+# one here to keep it; orphaned_families() lists the families that lost
+# theirs so the choice is made on sight, not by accident.
+ALWAYS_KEEP = []
+
+
+def apply_synonyms(name):
+    """Rewrite a brand that goes by two names into one of them."""
+    out = _clean(name)
+    for alias, canon in BRAND_SYNONYMS.items():
+        out = re.sub(re.escape(alias), canon, out, flags=re.I)
+    return out
+
+
+def exclude_reason(name):
+    """Why this P&L is left out, or None to keep it."""
+    text = _clean(name)
+    if any(squash(text) == squash(k) for k in ALWAYS_KEEP):
+        return None
+    flat = re.sub(r"[\s_]+", " ", text).strip().lower()
+
+    for needle in EXCLUDE_CONTAINS:
+        if needle.lower() in flat:
+            return f"contains {needle!r}"
+
+    if EXCLUDE_BARE_BAND:
+        for band in BANDS:
+            if flat == band.lower():
+                return f"a vantage band on its own ({band})"
+
+    if EXCLUDE_ALL_WITHOUT_NUMBER and _ALL_TAIL.search(text):
+        if not re.search(r"\d", _ALL_TAIL.sub("", text)):
+            return "a roll-up with no number in its name"
+    return None
+
+
+_ALL_TAIL = re.compile(r"(?:[\s_\-]+all|\ball)\s*$", re.I)
+
+
+def partition(names):
+    """(kept, [(name, reason), ...])."""
+    kept, dropped = [], []
+    for n in names:
+        why = exclude_reason(n)
+        (dropped.append((n, why)) if why else kept.append(n))
+    return kept, dropped
+
+
+def orphaned_families(kept, dropped):
+    """Families that keep their P&Ls but lost their roll-up to a rule.
+
+    The no-number rule cannot tell CREDITCARDS.COM_ALL - a family's only
+    roll-up - from Visa_ALL, which is not one. This names the families that
+    came out with rows but nothing to total them, so they can be put in
+    ALWAYS_KEEP if that is wrong.
+    """
+    live = {parse(n)["family"] for n in kept if not _ALL_TAIL.search(n)}
+    out = []
+    for name, why in dropped:
+        if not _ALL_TAIL.search(name):
+            continue
+        fam = parse(_ALL_TAIL.sub("", name))["family"]
+        hit = [f for f in live if squash(f).startswith(squash(fam))
+               or squash(fam).startswith(squash(f))]
+        if hit:
+            out.append((name, sorted(hit), why))
+    return out

@@ -153,3 +153,57 @@ def main():
 
 if __name__ == "__main__":
     main()
+    test_exclusions()
+
+
+def test_exclusions():
+    """The P&Ls the heat map leaves out, and the ones it must not."""
+    drop = ["TF 7599 DSP Rule", "Experian DSP $75 Rule 640+",
+            "Experian DSP $75 Rule <=600", "Secured Card<=600",
+            "MoneyLion DCO $75 <=600", "MoneyLion DCO $39 640+",
+            "BrightMoney $75_$300 <=600",
+            "Visa_ALL", "Amex_ALL", "Association_ALL", "Digital_ALL",
+            "Omni_ALL", "<=600", "601-639", "640+"]
+    keep = ["Credit Karma $75_$300 640+", "Credit Karma $75 640+",
+            "Credit Karma $75_ALL", "MoneyLion $75 601-6",
+            "Sunoco $0_$5000", "Organic Omni $10000 640+",
+            "AMEX DCO $0 640+", "Experian $39_$2000 601-6",
+            "CSOX $75_$400 <=600", "Credit Sesame $75_$400 <=600"]
+
+    kept, dropped = ms.partition(drop + keep)
+    assert sorted(kept) == sorted(keep), \
+        ("wrongly kept", sorted(set(kept) - set(keep)),
+         "wrongly dropped", sorted(set(keep) - set(kept)))
+    print(f"\n{len(dropped)} excluded, {len(kept)} kept")
+    for name, why in dropped:
+        print(f"  {name:<32} {why}")
+
+    # MoneyLion survives while MoneyLion DCO goes
+    assert "MoneyLion $75 601-6" in kept
+    assert all("DCO $75 <=600" not in k for k in kept)
+    # AMEX DCO is not MoneyLion DCO and stays
+    assert "AMEX DCO $0 640+" in kept
+
+    # a rule that orphans a live family says so
+    names = ["Creditcards.com $75 640+", "CREDITCARDS.COM_ALL"]
+    k2, d2 = ms.partition(names)
+    orphans = ms.orphaned_families(k2, d2)
+    assert orphans and orphans[0][0] == "CREDITCARDS.COM_ALL", orphans
+    print(f"\norphan warning: {orphans[0][0]} is the only roll-up for "
+          f"{orphans[0][1]}")
+
+    # ALWAYS_KEEP overrides the rules
+    ms.ALWAYS_KEEP.append("CREDITCARDS.COM_ALL")
+    try:
+        k3, _d3 = ms.partition(names)
+        assert "CREDITCARDS.COM_ALL" in k3
+    finally:
+        ms.ALWAYS_KEEP.remove("CREDITCARDS.COM_ALL")
+    print("ALWAYS_KEEP brings one back")
+
+    # CSOX and Credit Sesame resolve to the same thing
+    assert ms.squash(ms.apply_synonyms("Credit Sesame $75 640+")) \
+        == ms.squash("CSOX $75 640+")
+    assert ms.parse(ms.apply_synonyms("Credit Sesame $75_$300 640+"))["family"] \
+        == ms.parse("CSOX $75_$300 640+")["family"]
+    print("Credit Sesame and CSOX are one family")

@@ -151,9 +151,6 @@ def main():
     print("\nall assertions passed")
 
 
-if __name__ == "__main__":
-    main()
-    test_exclusions()
 
 
 def test_exclusions():
@@ -207,3 +204,8 @@ def test_exclusions():
     assert ms.parse(ms.apply_synonyms("Credit Sesame $75_$300 640+"))["family"] \
         == ms.parse("CSOX $75_$300 640+")["family"]
     print("Credit Sesame and CSOX are one family")
+
+
+if __name__ == "__main__":
+    main()
+    test_exclusions()

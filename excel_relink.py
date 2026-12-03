@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-excel_relink.py - change external workbook links in .xlsx / .xlsm / .xltx / .xltm
+excel_relink.py - change external workbook links in .xlsx / .xlsm / .xltx / .xltm / .xlsb
 files without touching formulas and without re-saving the workbook through a library.
 
 Why this approach is safe
@@ -12,6 +12,13 @@ where [1] points to xl/externalLinks/externalLink1.xml, and the real file path
 lives in one place only:
 
     xl/externalLinks/_rels/externalLink1.xml.rels   ->  Target="file:///C:\\Reports\\Sales%202025.xlsx"
+
+.xlsb (binary workbook) files use the same zip package: their formulas and link
+parts are binary (externalLink1.bin), but the path is still kept only in the
+plain-XML relationship file xl/externalLinks/_rels/externalLink1.bin.rels (the
+binary part just stores the relationship ID). So .xlsb files are handled the
+same way, with no binary records edited. As a safety net, the script also scans
+the binary parts and warns if an old path appears in them anyway.
 
 So this script:
   * opens the file as a zip archive (no openpyxl / pandas round-trip, which
@@ -42,8 +49,8 @@ Usage
 
 Limitations
 -----------
-  * .xls (Excel 97-2003) and .xlsb (binary) are not zip/XML; open and re-save
-    them as .xlsx first (or use Excel's Data > Edit Links).
+  * .xls (Excel 97-2003) is not a zip package; open and re-save it as .xlsx
+    or .xlsb first (or use Excel's Data > Edit Links).
   * Password-protected (encrypted) files must be decrypted first.
   * Hyperlinks (Insert > Link) are a different thing; they are not changed.
 """
@@ -62,7 +69,7 @@ import tempfile
 import zipfile
 from urllib.parse import quote, unquote
 
-EXT_RELS_RE = re.compile(r"^xl/externalLinks/_rels/externalLink\d+\.xml\.rels$", re.I)
+EXT_RELS_RE = re.compile(r"^xl/externalLinks/_rels/externalLink\d+\.(?:xml|bin)\.rels$", re.I)
 # Matches one <Relationship .../> element and lets us find its Target attribute.
 REL_ELEM_RE = re.compile(r"<(?:\w+:)?Relationship\b[^>]*>", re.S)
 TARGET_ATTR_RE = re.compile(r'(\bTarget\s*=\s*)(["\'])(.*?)\2', re.S)
@@ -147,9 +154,29 @@ def list_links(zf: zipfile.ZipFile) -> list[tuple[str, str]]:
 def check_is_ooxml(path: str) -> None:
     if not zipfile.is_zipfile(path):
         raise ValueError(
-            "not a zip-based Excel file (.xls/.xlsb or an encrypted workbook?). "
-            "Re-save it as .xlsx/.xlsm first."
+            "not a zip-based Excel file (.xls or an encrypted workbook?). "
+            "Re-save it as .xlsx/.xlsm/.xlsb first."
         )
+
+
+def find_paths_in_binary_parts(zf: zipfile.ZipFile, mapping, case_sensitive) -> list[str]:
+    """Report binary parts (.bin) that contain an old path as text.
+
+    Excel normally keeps external paths only in the .rels files, so this should find
+    nothing; if it does, those copies are left untouched and the user is warned.
+    Strings in .xlsb records are UTF-16LE, so the search decodes with that.
+    """
+    hits = []
+    for name in zf.namelist():
+        if not name.lower().endswith(".bin") or name.lower().endswith("vbaproject.bin"):
+            continue
+        data = zf.read(name)
+        texts = [data[i:].decode("utf-16-le", errors="ignore") for i in (0, 1)]
+        for old, _new in mapping:
+            needle = old if case_sensitive else old.lower()
+            if any(needle in (t if case_sensitive else t.lower()) for t in texts):
+                hits.append(f"{name} contains '{old}' inside binary data (not changed)")
+    return hits
 
 
 def relink_file(src: str, mapping, case_sensitive=False, dry_run=False,
@@ -173,6 +200,10 @@ def relink_file(src: str, mapping, case_sensitive=False, dry_run=False,
             if changes:
                 new_parts[name] = bom + new_text.encode("utf-8")
                 all_changes += [(name, o, n) for o, n in changes]
+
+        if src.lower().endswith(".xlsb"):
+            for warning in find_paths_in_binary_parts(zin, mapping, case_sensitive):
+                print(f"  WARNING: {warning}", file=sys.stderr)
 
         if dry_run or not new_parts:
             return all_changes

@@ -7,7 +7,8 @@
 -- and see the whole of what is different in four places.
 --
 --   1. the reporting window widens, because cumulative needs full history
---   2. every account is labelled Omni / Credit Karma (non-Omni) / Other Digital
+--   2. every account is labelled by product and acquisition segment:
+--      Organic Omni, Credit Karma Omni, and the non-Omni segments alongside
 --   3. ProductGroup and Retained become dimensions instead of a SUM
 --   4. those two dimensions join the GROUP BY
 --
@@ -15,10 +16,17 @@
 -- cumulating, the P&L and the levers - deliberately, so this file stays
 -- recognisable to anyone who knows the BAU query.
 --
--- IF THE FILE COMES BACK TOO BIG: add this to the acq_agg WHERE clause to drop
--- the rest of the digital book and keep only Omni and Credit Karma -
---     AND (mb2.product_name ILIKE '%omni%' OR mb2.acquisition_segment ILIKE '%omni%'
+-- IF THE FILE COMES BACK TOO BIG: add this to the acq_agg WHERE clause to keep
+-- only Omni and the two segments it was sold into -
+--     AND (mb2.product_name ILIKE '%omni%'
+--          OR mb2.acquisition_segment ILIKE '%organic%'
 --          OR mb2.acquisition_segment ILIKE '%credit karma%')
+--
+-- A NOTE ON THE WINDOW: Organic Omni's first vintage is March 2026, so by now
+-- its oldest accounts are only a few months on book. MOB 24 is not available
+-- and will not be for another year. The notebook judges it at MOB 4 and reads
+-- across from Credit Karma Omni, which ran from August 2025 to July 2026 and
+-- therefore has the seasoning Organic does not.
 -- ---------------------------------------------------------------------------
 
 -- CHANGE 1 of 4: the window is widened from the BAU 2026-01-01..2026-09-30.
@@ -52,15 +60,26 @@ WITH acq_agg AS (
        mb2.acquisition_credit_line,
        mb2.purchase_apr,
        CASE WHEN mb2.original_portfolio_id BETWEEN 30 AND 39 THEN 1 ELSE 0 END AS retained_flag,
-       -- CHANGE 2 of 4: label every account as Omni, as the rest of Credit
-       -- Karma, or as the rest of the digital book. The analysis needs the
-       -- other two as benchmarks - a loss only means something next to a
-       -- comparable that makes money.
+       -- CHANGE 2 of 4: split Omni by its acquisition segment, and keep the
+       -- matching non-Omni segments as benchmarks.
        -- EDIT: run find_omni.sql first and put YOUR exact spellings here.
+       -- Omni is a PRODUCT NAME. It was sold into two acquisition segments and
+       -- only those two matter: Organic and Credit Karma. They are separate
+       -- products for this purpose - different launch dates, different
+       -- economics - so they are never added together.
+       --   Organic Omni       launched March 2026, still running
+       --   Credit Karma Omni  launched August 2025, STOPPED July 2026
+       -- 'Omni - other segment' should come back empty. If it does not, the
+       -- rule above is wrong and the analysis needs to know that, which is why
+       -- it is a visible row rather than a silent ELSE.
        CASE
-           WHEN mb2.product_name        ILIKE '%omni%'         THEN 'Omni'
-           WHEN mb2.acquisition_segment ILIKE '%omni%'         THEN 'Omni'
-           WHEN mb2.acquisition_segment ILIKE '%credit karma%' THEN 'Credit Karma (non-Omni)'
+           WHEN mb2.product_name ILIKE '%omni%'
+                AND mb2.acquisition_segment ILIKE '%organic%'      THEN 'Organic Omni'
+           WHEN mb2.product_name ILIKE '%omni%'
+                AND mb2.acquisition_segment ILIKE '%credit karma%' THEN 'Credit Karma Omni'
+           WHEN mb2.product_name ILIKE '%omni%'                    THEN 'Omni - other segment'
+           WHEN mb2.acquisition_segment ILIKE '%organic%'          THEN 'Organic (non-Omni)'
+           WHEN mb2.acquisition_segment ILIKE '%credit karma%'     THEN 'Credit Karma (non-Omni)'
            ELSE 'Other Digital'
        END AS product_group
    FROM cstone_biz.profit.pti_fact_acquisition mb2

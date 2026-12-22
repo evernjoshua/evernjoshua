@@ -218,6 +218,126 @@ def test_average_receivable_is_averaged_over_months_not_rows():
     print("ok  cumulative: average receivable is per month, not per row")
 
 
+def two_products():
+    """Organic Omni from 2026-03 (young), Credit Karma Omni 2025-08..2026-07
+    (older, and stopped) - the real shape of the problem."""
+    rows = []
+    plan = [("Organic Omni",      ["2026-%02d" % m for m in range(3, 10)]),
+            ("Credit Karma Omni", ["2025-%02d" % m for m in range(8, 13)] +
+                                  ["2026-%02d" % m for m in range(1, 8)])]
+    asof = (2026, 12)
+    for group, vintages in plan:
+        for v in vintages:
+            y, m = int(v[:4]), int(v[5:])
+            maxmob = (asof[0] - y) * 12 + (asof[1] - m)
+            for mob in range(1, maxmob + 1):
+                rows.append(dict(
+                    ProductGroup=group, Retained="Non-Retained", Vintage=v,
+                    VintageDate=v + "-28", Branding="Omni", Acquisitions="PQ",
+                    Association="Visa",
+                    AcqSource="Organic" if "Organic" in group else "Credit Karma",
+                    Subchannel="Digital", AnnualFeeGroup="75/Annual", Fee="75",
+                    OriginalCreditLine=300, VantageRange="601-639",
+                    MonthsOnBooks=mob,
+                    NewAccounts=100 if mob == 1 else 0,
+                    GrossRevenue=4.0 * 100,
+                    ProvisionExpense=2.0 * 100,
+                    CustomerServiceExpense=0.5 * 100,
+                    CollectionsExpensePreCalland530=0.0,
+                    CollectionsExpense60Plus=0.0, SystemsExpense=0.0,
+                    CreditProtectionExpense=0.0, OtherOverheadExpense=0.0,
+                    CostofFundsExpense=0.6 * 100,
+                    OneTimeBookingExpense=18.0 * 100 if mob == 1 else 0.0,
+                    RecoveryExpense=0.0, FraudGrossAmount88=0.0,
+                    FraudNetAmount52=0.0, EndingReceivable=120.0 * 100,
+                    ChargeOffPrincipalAmount=0.0, RecoveriesAmount=0.0,
+                    NetCashFlow=0.0,
+                ))
+    return pd.DataFrame(rows)
+
+
+def test_mob_cover_shows_what_cannot_be_asked():
+    cover = om.mob_cover(two_products()).set_index("ProductGroup")
+    org = cover.loc["Organic Omni"]
+    ck  = cover.loc["Credit Karma Omni"]
+    # Organic opened 2026-03, so by 2026-12 its oldest cohort is 9 months on
+    # book. MOB 4 is reachable, MOB 12 and 24 are not - at all.
+    assert org.DeepestMOB == 9, org.DeepestMOB
+    assert org.MOB4 > 0 and org.MOB12 == 0 and org.MOB24 == 0, org.to_dict()
+    assert org.FirstVintage == "2026-03" and org.LastVintage == "2026-09"
+    # Credit Karma Omni opened 2025-08 and stopped 2026-07, so it reaches 16
+    assert ck.DeepestMOB == 16, ck.DeepestMOB
+    assert ck.MOB12 > 0 and ck.MOB24 == 0, ck.to_dict()
+    print("ok  mob_cover: Organic cannot reach MOB 12, Credit Karma Omni can")
+
+
+def test_deepest_mob_respects_the_share_floor():
+    df = two_products()
+    # every Organic vintage reaches MOB 3, only the oldest reaches 9
+    assert om.deepest_mob(df, "Organic Omni", min_share=1.0) == 3
+    assert om.deepest_mob(df, "Organic Omni", min_share=0.01) == 9
+    # vintages 2026-03..09 reach MOB 9,8,7,6,5,4,3 - so 4 of the 7 reach MOB 6
+    assert om.deepest_mob(df, "Organic Omni", min_share=0.5) == 6
+    print("ok  deepest_mob: trades depth against how much of the book is left")
+
+
+def test_projecting_a_product_onto_its_own_development_returns_itself():
+    """The invariant that proves the arithmetic: take Credit Karma Omni's own
+    MOB 4 P&L, carry it forward on its own MOB 4 -> MOB 16 development, and it
+    must land exactly on its own MOB 16 P&L. Both methods, to the cent."""
+    df = two_products()
+    ck = df[df.ProductGroup == "Credit Karma Omni"]
+    seasoned = ck.groupby("Vintage").MonthsOnBooks.max()
+    ck16 = ck[ck.Vintage.isin(seasoned[seasoned >= 16].index)]
+
+    early  = om.pnl(om.cumulative(ck16, 4,  ["ProductGroup"]).iloc[0])
+    mature = om.pnl(om.cumulative(ck16, 16, ["ProductGroup"]).iloc[0])
+    dev = om.development(early, mature)
+    assert dev.attrs["from_mob"] == 4 and dev.attrs["to_mob"] == 16
+
+    for how in ("ratio", "delta"):
+        back = om.project(early, dev, how=how)
+        assert abs(om.pti(back) - om.pti(mature)) < 1e-9, (how, om.pti(back))
+        for a, b in zip(back.PerAccount, mature.PerAccount):
+            assert abs(a - b) < 1e-9, (how, a, b)
+    print("ok  project: a product carried forward on its own curve lands on itself")
+
+
+def test_projection_moves_the_young_product_the_right_way():
+    df = two_products()
+    ck = df[df.ProductGroup == "Credit Karma Omni"]
+    seasoned = ck.groupby("Vintage").MonthsOnBooks.max()
+    ck16 = ck[ck.Vintage.isin(seasoned[seasoned >= 16].index)]
+    dev = om.development(
+        om.pnl(om.cumulative(ck16, 4,  ["ProductGroup"]).iloc[0]),
+        om.pnl(om.cumulative(ck16, 16, ["ProductGroup"]).iloc[0]))
+
+    org = df[df.ProductGroup == "Organic Omni"]
+    org4 = om.pnl(om.cumulative(org, 4, ["ProductGroup"]).iloc[0])
+    # At MOB 4 the $18 booking cost is fully in against only 4 months of margin,
+    # so the young product shows a loss...
+    assert om.pti(org4) < 0, om.pti(org4)
+    # ...and twelve more months of margin at $0.90/month must turn it positive.
+    for how in ("ratio", "delta"):
+        fwd = om.project(org4, dev, how=how)
+        assert fwd.attrs["mob"] == 16
+        assert om.pti(fwd) > om.pti(org4), (how, om.pti(fwd))
+    print("ok  project: carries the young product forward, booking cost and all")
+
+
+def test_project_rejects_an_unknown_method():
+    df = two_products()
+    ck = df[df.ProductGroup == "Credit Karma Omni"]
+    e = om.pnl(om.cumulative(ck, 4, ["ProductGroup"]).iloc[0])
+    try:
+        om.project(e, om.development(e, e), how="guess")
+    except ValueError as err:
+        assert "ratio" in str(err)
+        print("ok  project: refuses a method it does not have")
+    else:
+        raise AssertionError("expected a ValueError")
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

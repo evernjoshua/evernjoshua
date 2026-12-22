@@ -341,6 +341,130 @@ def mix(table, attribute, target_shares):
 
 
 # =========================================================================== #
+#  SEASONING - what the data can and cannot be asked                           #
+# =========================================================================== #
+
+def mob_cover(df, by="ProductGroup", checkpoints=(4, 6, 12, 18, 24, 36)):
+    """How deep each product can actually be judged.
+
+    A cohort can only be read at month on book 24 if it has LIVED 24 months.
+    Organic Omni opened in March 2026, so it has not, and no amount of method
+    gets round that. Each MOBn column is the share of booked accounts whose
+    vintage reaches that month - read it before anything else, because it sets
+    what the analysis is allowed to claim.
+    """
+    v = df.groupby([by, "Vintage"]).agg(MaxMOB=(MOB, "max")).reset_index()
+    b = (df[df[MOB] == 1].groupby([by, "Vintage"])[BOARDS].sum()
+           .rename("Boards").reset_index())
+    v = v.merge(b, on=[by, "Vintage"], how="left").fillna({"Boards": 0})
+
+    rows = []
+    for group, part in v.groupby(by):
+        total = part.Boards.sum()
+        row = {by: group, "Vintages": len(part), "BookedAccounts": total,
+               "FirstVintage": part.Vintage.min(), "LastVintage": part.Vintage.max(),
+               "DeepestMOB": int(part.MaxMOB.max())}
+        for m in checkpoints:
+            row[f"MOB{m}"] = (part.loc[part.MaxMOB >= m, "Boards"].sum() / total
+                              if total else 0.0)
+        rows.append(row)
+    return pd.DataFrame(rows).sort_values("BookedAccounts", ascending=False)
+
+
+def deepest_mob(df, group, by="ProductGroup", min_share=0.5):
+    """The deepest month on book at which at least `min_share` of a product's
+    booked accounts can still be seen. Going deeper than this reads a handful of
+    the oldest vintages and calls it the product."""
+    part = df[df[by] == group]
+    if part.empty:
+        return 0
+    v = part.groupby("Vintage").agg(MaxMOB=(MOB, "max"))
+    b = part[part[MOB] == 1].groupby("Vintage")[BOARDS].sum().rename("Boards")
+    v = v.join(b).fillna({"Boards": 0})
+    total = v.Boards.sum()
+    if not total:
+        return 0
+    ok = [m for m in range(1, int(v.MaxMOB.max()) + 1)
+          if v.loc[v.MaxMOB >= m, "Boards"].sum() / total >= min_share]
+    return max(ok) if ok else 0
+
+
+# =========================================================================== #
+#  READ-ACROSS - borrowing seasoning from a product that already ran           #
+# =========================================================================== #
+
+def development(early, mature):
+    """How an older product's P&L moved between two months on book.
+
+    Credit Karma Omni ran from August 2025 to July 2026, so its accounts have
+    the seasoning Organic Omni cannot have yet. This measures, line by line,
+    what happened to it between the early month and the mature one - and that
+    is an OBSERVED curve, not a forecast, because that product is finished.
+
+    Two readings of the same movement, and they are both here on purpose:
+        Ratio - the line multiplied by this much
+        Delta - the line gained this many dollars an account
+    They disagree when the two products run at different scale, and the gap
+    between them is the honest width of the answer. Do not pick one quietly.
+    """
+    e = early.set_index("Line").PerAccount
+    m = mature.set_index("Line").PerAccount
+    t = pd.DataFrame({"Early": e, "Mature": m.reindex(e.index)}).fillna(0.0)
+    t["Delta"] = t.Mature - t.Early
+    # A ratio off a line that is near zero early on is meaningless, so it is
+    # left blank and that line falls back to the delta.
+    t["Ratio"] = t.Mature / t.Early.where(t.Early.abs() > 0.005)
+    out = t.reset_index()
+    out.attrs["from_mob"]  = early.attrs["mob"]
+    out.attrs["to_mob"]    = mature.attrs["mob"]
+    out.attrs["early_pti"] = early.attrs["pti_per_account"]
+    out.attrs["mature_pti"] = mature.attrs["pti_per_account"]
+    er, mr = (early.attrs["avg_receivable_per_account"],
+              mature.attrs["avg_receivable_per_account"])
+    out.attrs["receivable_ratio"] = (mr / er) if er else 1.0
+    return out
+
+
+def project(lines, dev, how="ratio"):
+    """Carry a young product forward on an older one's development.
+
+    THE ASSUMPTION, and it is the whole thing: that Organic Omni will develop
+    from here the way Credit Karma Omni developed. Say it out loud. The two
+    share a product but not a channel, and the organic channel is exactly the
+    kind of difference that could break it.
+
+    Run it both ways - how="ratio" and how="delta" - and present the pair as a
+    range. A single number here would be false precision.
+    """
+    if how not in ("ratio", "delta"):
+        raise ValueError('how must be "ratio" or "delta"')
+    d = dev.set_index("Line")
+    out = lines.copy()
+    out.attrs = dict(lines.attrs)
+
+    values = []
+    for _, r in lines.iterrows():
+        if r.Line not in d.index:
+            values.append(r.PerAccount)
+            continue
+        row = d.loc[r.Line]
+        if how == "ratio" and pd.notna(row.Ratio):
+            values.append(r.PerAccount * row.Ratio)
+        else:
+            values.append(r.PerAccount + row.Delta)
+    out["PerAccount"] = values
+
+    revenue  = out.loc[out.Kind == "revenue", "PerAccount"].sum()
+    expenses = out.loc[out.Kind == "expense", "PerAccount"].sum()
+    out.attrs["pti_per_account"] = revenue - expenses
+    out.attrs["mob"] = dev.attrs["to_mob"]
+    out.attrs["avg_receivable_per_account"] = (
+        lines.attrs["avg_receivable_per_account"] * dev.attrs["receivable_ratio"])
+    out.attrs["projected"] = how
+    return out
+
+
+# =========================================================================== #
 #  CROSS-CHECK - the accrual P&L against the cash flow                         #
 # =========================================================================== #
 
